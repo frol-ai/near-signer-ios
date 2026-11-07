@@ -1,12 +1,27 @@
-// NEAR Signer camera executor for near-connect: the request goes to the phone as a loop of QR
-// codes, the answer comes back as one QR code (see README.md "Camera transfer"). No Bluetooth,
-// no USB: the phone's camera is the only input, and a camera on this side (live, or a photo taken
-// in place on a phone or tablet), or typing, the way back.
+// NEAR Signer executor for near-connect: the request goes to the phone as a loop of QR codes and
+// the answer comes back as one QR code, or as a loop of codes when it is longer than one holds
+// (see README.md "Camera transfer"); or, in a browser with Web Bluetooth, both go over Bluetooth
+// to the phone's Ledger Nano X emulation (README.md "Protocol", ble.js here). The camera needs no
+// radio: the phone's camera is the only input, and a camera on this side (live, or a photo taken
+// in place on a phone or tablet), or typing, the way back. Each request screen offers the other
+// way, and the executor remembers the choice.
+//
+// The phone's key is ed25519 or ML-DSA-65 (post-quantum, NEP-645), chosen by the connect
+// screen's account type. Both are keys of the phone's recovery phrase at the same derivation path,
+// in two trees (NEP-649), so every request names the tree: the camera message's instruction bit
+// 0x40, P1's bit 0x40 over Bluetooth. A connected account keeps its type in its public key's
+// prefix, and every later request for it follows that key, not the control; the answers are typed
+// by their length. An ML-DSA-65 key's own
+// account is a universal account (NEP-655), "0u…", created by its first deposit: before its first
+// transaction or delegate action the executor checks the account, asks for the deposit when
+// there is none, and has the phone sign the activation transaction when the account is still
+// uninitialized (one more request, "Activate the account"), then goes on with the app's request.
 //
 // This file is the executor's own code. scripts/build-optical-executor.mjs bundles it with the
-// codec (optical.mjs, qr.mjs, borsh.mjs) and the vendored QR generator into the single file
-// near-connect loads, host/optical/near-signer-qr-executor.js. Its manifest entry (the schema of
-// near-connect 0.11; every field below is required by `registerDebugWallet`):
+// codec (optical.mjs, qr.mjs, borsh.mjs), the Bluetooth transport (ble.js) and the vendored QR
+// generator into the single file near-connect loads, host/optical/near-signer-qr-executor.js. Its
+// manifest entry (the schema of near-connect 0.11; every field below is required by
+// `registerDebugWallet`):
 //
 //   {
 //     "id": "near-signer-qr",
@@ -22,12 +37,15 @@
 //                   "signInWithFunctionCallKey": true, "signAndSendTransaction": true,
 //                   "signAndSendTransactions": true, "signDelegateActions": true,
 //                   "mainnet": true, "testnet": true },
-//     "permissions": { "storage": true, "allowsOpen": ["https://<your host>/near-signer-qr-camera.html"] }
+//     "permissions": { "storage": true, "bluetooth": true,
+//                      "allowsOpen": ["https://<your host>/near-signer-qr-camera.html"] }
 //   }
 //
 // `allowsOpen` is the camera page, served next to the executor; without it near-connect refuses
 // to open the page and the executor says so, leaving a photo and typing. The host must serve the
-// page as HTML (GitHub's raw URLs serve text).
+// page as HTML (GitHub's raw URLs serve text). `bluetooth` makes near-connect give the iframe
+// `allow="bluetooth *"`; without it the browser's device chooser refuses, and the executor says so
+// and offers the camera.
 //
 // near-connect's sandbox gives the iframe no camera: its origin is opaque, and a browser refuses
 // getUserMedia there whatever the iframe's `allow` says (Chrome: "Invalid security origin"). So the
@@ -40,7 +58,14 @@
 
 const STORAGE_ACCOUNTS = "near-signer-qr:accounts";
 const STORAGE_PATH = "near-signer-qr:derivationPath";
+/// "ml-dsa-65" or "ed25519": the account type chosen at the last connection, which the connect
+/// screen starts with.
+const STORAGE_KEY_TYPE = "near-signer-qr:keyType";
+/// "camera" or "bluetooth": the way the last request went, which the next one starts with.
+const STORAGE_TRANSPORT = "near-signer-qr:transport";
 const DEFAULT_PATH = "44'/397'/0'/0'/1'";
+/// A new connection's account type: quantum-safe, the recommended one.
+const DEFAULT_KEY_TYPE = "ml-dsa-65";
 const RPC_URLS = { mainnet: "https://free.rpc.fastnear.com", testnet: "https://test.rpc.fastnear.com" };
 const ACCOUNT_APIS = { mainnet: "https://api.mainnet.fastnear.com", testnet: "https://api.testnet.fastnear.com" };
 const MAX_BLOCK_HEIGHT_INCREMENT = 900n; // about 15 minutes, for delegate actions
@@ -72,6 +97,7 @@ const STYLE = `<style>
   input, textarea { font: inherit; width: 100%; box-sizing: border-box; background: rgba(255, 255, 255, 0.05); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 11px 12px; outline: none; }
   input:focus, textarea:focus { border-color: var(--accent); }
   textarea.answer { font-family: ui-monospace, Menlo, monospace; font-size: 13px; letter-spacing: 0.5px; text-transform: uppercase; min-height: 50px; resize: none; }
+  textarea.copyable { font-family: ui-monospace, Menlo, monospace; font-size: 13px; resize: none; word-break: break-all; }
   .btn { display: block; width: 100%; font: inherit; font-weight: 600; font-size: 15px; padding: 12px; border-radius: 12px; border: 0; cursor: pointer; margin-top: 10px; background: var(--accent); color: var(--accent-ink); }
   .btn:disabled { opacity: 0.5; cursor: default; }
   .btn-text { background: none; border: 0; color: var(--muted); font: inherit; font-size: 13px; cursor: pointer; display: block; margin: 6px auto 0; padding: 6px 10px; }
@@ -93,6 +119,17 @@ const STYLE = `<style>
   details[open] summary::before { transform: rotate(90deg); }
   details[open] summary { margin-bottom: 8px; }
   .field-label { font-size: 12px; color: var(--muted); margin: 8px 0 6px; display: block; }
+  /* Choices one under the other, each a card that is the label of its radio, with a line under its name. */
+  .choices { display: flex; flex-direction: column; gap: 8px; }
+  .choice { display: flex; align-items: flex-start; gap: 10px; padding: 11px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); cursor: pointer; }
+  .choice:hover { background: rgba(255, 255, 255, 0.08); }
+  .choice:has(input:checked) { border-color: var(--accent); background: rgba(0, 212, 170, 0.08); }
+  .choice:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .choice input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; padding: 0; accent-color: var(--accent); cursor: pointer; }
+  .choice-text { flex: 1; min-width: 0; }
+  .choice-title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-weight: 600; }
+  .choice-line { display: block; margin-top: 2px; color: var(--muted); font-size: 12.5px; line-height: 1.4; }
+  .tag { font-size: 11px; font-weight: 600; line-height: 1; padding: 3px 7px; border-radius: 999px; background: rgba(0, 212, 170, 0.16); color: var(--accent); white-space: nowrap; }
   .spinner { width: 28px; height: 28px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; margin: 28px auto 14px; animation: spin 0.8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .muted { color: var(--muted); font-size: 12px; }
@@ -142,17 +179,55 @@ async function verifySignature(publicKey, digest, signature) {
     }
 }
 
+/// The key type of a key's string form, which is the tree a request for it names: "ml-dsa-65"
+/// for an `ml-dsa-65:` key, "ed25519" otherwise.
+function phoneKeyType(publicKey) {
+    return publicKey.startsWith("ml-dsa-65:") ? "ml-dsa-65" : "ed25519";
+}
+
+/// The phone's refusal in words. A wallet on the phone that holds one key type only (an imported
+/// key, the Secure Enclave key) answers a request for the other with a bad path, which says
+/// nothing to the person about the quantum-safe choice; that one gets its own sentence.
+function phoneVerdict(status, keyType) {
+    if (status === 0xb00b && keyType === "ml-dsa-65") {
+        return "the phone has no quantum-safe key for this wallet. Connect again and choose Classic (ed25519), or use a wallet made from a recovery phrase.";
+    }
+    return statusMessage(status);
+}
+
 // MARK: - The transfer
 
-/// Shows `request` to the phone and resolves with the response's result bytes. Rejects with a
-/// readable error on cancel, rejection or any other status.
-/// `account` is the account the request is about (receiver, app), shown on its own line in
-/// monospace so a 64-character implicit id wraps instead of running off the screen.
-async function requestFromPhone({ kind, path, payload = new Uint8Array(0), title, detail, account }) {
+/// Shows `request` to the phone and resolves with the response's result bytes: through the
+/// camera transfer, or over Bluetooth in a browser that has it. Each screen offers the other way,
+/// and the way the request went is remembered for the next one. Rejects with a readable error on
+/// cancel, rejection or any other status. `keyType` ("ed25519" or "ml-dsa-65") names the phone's
+/// key at `path`. `account` is the account the request is about
+/// (receiver, app), shown on its own line in monospace so a 64-character implicit id wraps
+/// instead of running off the screen.
+async function requestFromPhone(request) {
     await window.selector.ui.showIframe();
+    let transport = await preferredTransport();
+    for (;;) {
+        const outcome =
+            transport === "bluetooth" ? await requestOverBluetooth(request) : await requestOverCamera(request);
+        if (!outcome.switchTo) return outcome.result;
+        transport = outcome.switchTo;
+        await window.selector.storage.set(STORAGE_TRANSPORT, transport);
+    }
+}
+
+/// The way the last request went, when this browser still has it; the camera otherwise.
+async function preferredTransport() {
+    const stored = await window.selector.storage.get(STORAGE_TRANSPORT);
+    return stored === "bluetooth" && bleAvailable() ? "bluetooth" : "camera";
+}
+
+/// The camera transfer: the request as QR codes, the answer read back. Resolves with
+/// `{ result }`, or with `{ switchTo: "bluetooth" }` when the person would rather use Bluetooth.
+async function requestOverCamera({ kind, path, keyType, payload = new Uint8Array(0), title, detail, account }) {
     const deflated = await deflateIfSmaller(payload);
     return new Promise((resolve, reject) => {
-        const message = encodeRequest({ kind, path, payload, deflated });
+        const message = encodeRequest({ kind, path, keyType, payload, deflated });
         let sender;
         let sequence = 0;
         let timer = null;
@@ -183,6 +258,7 @@ async function requestFromPhone({ kind, path, payload = new Uint8Array(0), title
                 <p class="progress" id="counter"></p>
                 <p class="lead">On the iPhone, open NEAR Signer, tap <b>Scan from computer</b> and point it at this code. Approve there, then continue with the phone's answer.</p>
                 <button class="btn" id="continue" type="button">Continue</button>
+                ${bleAvailable() ? `<button class="btn-text" id="bluetooth" type="button">Use Bluetooth instead</button>` : ""}
             </div>
             <div id="answer" hidden>
                 <div class="spinner small" id="waiting" hidden></div>
@@ -268,6 +344,8 @@ async function requestFromPhone({ kind, path, payload = new Uint8Array(0), title
             clearTimeout(settle);
             observer?.disconnect();
             window.removeEventListener("message", onMessage);
+            document.removeEventListener("keydown", onKeydown);
+            document.removeEventListener("paste", onPaste);
             // The camera page closes itself once it has shown the outcome.
             tell(true, note);
             panel = null;
@@ -328,18 +406,20 @@ async function requestFromPhone({ kind, path, payload = new Uint8Array(0), title
                 accept($("typed").value);
             }
         });
-        document.addEventListener("keydown", (event) => {
+        const onKeydown = (event) => {
             if (!done && event.key === "Escape") finish(() => reject(new Error("User cancelled")), "Cancelled.");
-        });
+        };
+        document.addEventListener("keydown", onKeydown);
         // A code pasted anywhere on the screen counts, typed or not.
-        document.addEventListener("paste", (event) => {
+        const onPaste = (event) => {
             if (done || event.target === $("typed")) return;
             const text = event.clipboardData?.getData("text") ?? "";
             if (!parseResponse(text)) return;
             showTyping();
             $("typed").value = text;
             accept(text);
-        });
+        };
+        document.addEventListener("paste", onPaste);
 
         const accept = (text) => {
             const response = parseResponse(text);
@@ -352,29 +432,38 @@ async function requestFromPhone({ kind, path, payload = new Uint8Array(0), title
                 return false;
             }
             if (response.status !== 0x9000) {
-                const message = statusMessage(response.status);
+                const message = phoneVerdict(response.status, keyType);
                 finish(() => reject(new Error(`NEAR Signer: ${message}`)), `The phone says: ${message}`);
                 return true;
             }
-            finish(() => resolve(response.result));
+            finish(() => resolve({ result: response.result }));
             return true;
         };
 
         $("confirm").addEventListener("click", () => accept($("typed").value));
         $("cancel").addEventListener("click", () => finish(() => reject(new Error("User cancelled")), "Cancelled."));
         // Codes read by the camera page or found in a photo: the first that is an answer goes
-        // through `accept`, which also catches an answer to another request.
+        // through `accept`, which also catches an answer to another request. The camera page
+        // assembles a loop of answer frames itself and posts the whole answer's text; a photo
+        // holds one frame of such a loop at best, which is no answer.
         const readCodes = (codes) => {
-            const text = codes.find((code) => parseResponse(code));
-            if (!text) {
+            const reader = new ResponseReceiver();
+            let outcome = { kind: "ignored" };
+            for (const code of codes) {
+                outcome = reader.receive(code);
+                if (outcome.kind === "complete") break;
+            }
+            if (outcome.kind !== "complete") {
                 $("error").textContent =
-                    codes.length > 0
-                        ? "That QR code isn't a NEAR Signer answer."
-                        : "No QR code in that photo. Get the whole code in the frame, in focus, and try again.";
+                    outcome.kind === "progress"
+                        ? "This answer is longer than one code: use the camera, or paste the text."
+                        : codes.length > 0
+                          ? "That QR code isn't a NEAR Signer answer."
+                          : "No QR code in that photo. Get the whole code in the frame, in focus, and try again.";
                 return;
             }
-            $("typed").value = text;
-            accept(text);
+            $("typed").value = outcome.text;
+            accept(outcome.text);
         };
         $("file").addEventListener("change", async () => {
             const [file] = $("file").files;
@@ -432,6 +521,91 @@ async function requestFromPhone({ kind, path, payload = new Uint8Array(0), title
             else if (id === "photo" || id === "photo-link") $("file").click();
             else if (id === "type") showTyping();
         });
+        $("bluetooth")?.addEventListener("click", () =>
+            finish(() => resolve({ switchTo: "bluetooth" }), "Switched to Bluetooth."),
+        );
+    });
+}
+
+/// Bluetooth: the request goes to the phone's Ledger Nano X emulation (ble.js) and the answer
+/// comes back the same way, with no code to scan. The browser's device chooser opens only from
+/// a click, so the screen has one button, then says what is happening. The phone's verdict (a
+/// rejection, a request it refuses) ends the request as it does with the camera; a link that
+/// failed (no phone chosen, disconnected) is said on the screen, with the button back for
+/// another try. Resolves with `{ result }`, or with `{ switchTo: "camera" }`.
+async function requestOverBluetooth({ kind, path, keyType, payload = new Uint8Array(0), title, detail, account }) {
+    return new Promise((resolve, reject) => {
+        const $ = showScreen(`
+            ${header(title, `${escapeHtml(detail)}${account ? `<span class="account-id">${escapeHtml(account)}</span>` : ""}`)}
+            <p class="lead">On the iPhone, open NEAR Signer and keep it on the screen, with Bluetooth on. Then connect: the browser lists the phone as <b>NEAR Signer</b>.</p>
+            <button class="btn" id="connect" type="button">Connect over Bluetooth</button>
+            <div class="spinner small" id="busy" hidden></div>
+            <p class="progress" id="status" aria-live="polite"></p>
+            <p class="error" id="error" aria-live="polite"></p>
+            <div class="row">
+                <button class="btn-text" id="camera-instead" type="button">Use the camera instead</button>
+                <button class="btn-text" id="cancel" type="button">Cancel</button>
+            </div>
+        `);
+        let link = null;
+        let done = false;
+        const say = (text) => {
+            $("status").textContent = text;
+        };
+        const dropLink = () => {
+            link?.disconnect();
+            link = null;
+        };
+        const finish = (callback) => {
+            if (done) return;
+            done = true;
+            dropLink();
+            callback();
+        };
+        $("connect").addEventListener("click", async () => {
+            $("error").textContent = "";
+            $("connect").disabled = true;
+            $("busy").hidden = false;
+            try {
+                say("Choose NEAR Signer in the browser's list of devices.");
+                link = await bleConnect({ onStatus: say });
+                // Cancelled while connecting: the link that came up is not wanted.
+                if (done) {
+                    dropLink();
+                    return;
+                }
+                say(
+                    kind === "publicKey"
+                        ? "Waiting for the phone to share the address…"
+                        : "Waiting for your approval on the phone…",
+                );
+                const result = await bleRequest(link, {
+                    kind,
+                    path,
+                    keyType,
+                    payload,
+                    onProgress: (sent, total) => {
+                        if (total > 1) say(`Sending the request to the phone: ${sent} of ${total}…`);
+                    },
+                });
+                finish(() => resolve({ result }));
+            } catch (error) {
+                if (done) return;
+                dropLink();
+                if (error instanceof BleStatusError) {
+                    finish(() =>
+                        reject(new Error(`NEAR Signer: ${phoneVerdict(error.status, keyType)}`, { cause: error })),
+                    );
+                    return;
+                }
+                say("");
+                $("error").textContent = error.message;
+                $("connect").disabled = false;
+                $("busy").hidden = true;
+            }
+        });
+        $("camera-instead").addEventListener("click", () => finish(() => resolve({ switchTo: "camera" })));
+        $("cancel").addEventListener("click", () => finish(() => reject(new Error("User cancelled"))));
     });
 }
 
@@ -501,7 +675,10 @@ async function rpc(network, method, params) {
     });
     const json = await response.json();
     if (json.error) {
-        throw new Error(rpcErrorMessage(json.error, network));
+        // `rpcCause` is the error's name (UNKNOWN_ACCOUNT, …), for callers that expect one.
+        const error = new Error(rpcErrorMessage(json.error, network));
+        error.rpcCause = json.error.cause?.name;
+        throw error;
     }
     if (json.result?.error) {
         throw new Error(typeof json.result.error === "string" ? json.result.error : JSON.stringify(json.result.error));
@@ -564,15 +741,72 @@ async function sendTransaction(network, signedTransaction) {
     });
 }
 
-/// Named accounts that list the key (FastNEAR's index); empty when the lookup fails.
+/// Named accounts that list the key (FastNEAR's index); empty when the lookup fails. The chain
+/// lists an ML-DSA-65 key by its handle, so that is asked too when the full key gives nothing.
 async function accountsForKey(network, publicKey) {
-    try {
-        const response = await fetch(`${ACCOUNT_APIS[network] ?? ACCOUNT_APIS.mainnet}/v0/public_key/${publicKey}`);
-        if (!response.ok) return [];
-        return (await response.json()).account_ids ?? [];
-    } catch {
-        return [];
+    const keys = [publicKey];
+    if (publicKey.startsWith("ml-dsa-65:")) {
+        keys.push(`ml-dsa-65-hash:${base58Encode(mlDsa65Handle(publicKeyBytes(publicKey).subarray(1)))}`);
     }
+    const found = new Set();
+    for (const key of keys) {
+        try {
+            const response = await fetch(`${ACCOUNT_APIS[network] ?? ACCOUNT_APIS.mainnet}/v0/public_key/${key}`);
+            if (!response.ok) continue;
+            for (const id of (await response.json()).account_ids ?? []) found.add(id);
+        } catch {
+            // The index is down, or refuses the key: the next form, or none.
+        }
+    }
+    return [...found];
+}
+
+/// What the chain says of a universal account: `missing` (never funded: it does not exist),
+/// `uninitialized` (funded, waiting for its first transaction to set it up; `bootstrapNonce` is
+/// the nonce that transaction must follow) or `active`. `view_account` of an uninitialized
+/// account answers with `state: "uninitialized"` and `bootstrap_nonce`; a missing one with
+/// UNKNOWN_ACCOUNT.
+async function universalAccountState(network, accountId) {
+    let account;
+    try {
+        account = await rpc(network, "query", {
+            request_type: "view_account",
+            finality: "final",
+            account_id: accountId,
+        });
+    } catch (error) {
+        if (error.rpcCause === "UNKNOWN_ACCOUNT" || /does not exist/.test(error.message)) return { state: "missing" };
+        throw error;
+    }
+    if (account.state === "uninitialized" || (account.state === undefined && account.bootstrap_nonce != null)) {
+        return { state: "uninitialized", bootstrapNonce: BigInt(account.bootstrap_nonce) };
+    }
+    return { state: "active" };
+}
+
+/// The access key's nonce once the chain lists the key on the account at final blocks: a freshly
+/// activated account's key takes a few seconds to get there.
+async function waitForAccessKey(network, accountId, publicKey, attempts = 20) {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return await rpc(network, "query", {
+                request_type: "view_access_key",
+                finality: "final",
+                account_id: accountId,
+                public_key: publicKey,
+            });
+        } catch (error) {
+            if (attempt + 1 >= attempts) throw error;
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
+    }
+}
+
+/// The failure in a transaction's outcome, as a sentence, or null when it succeeded.
+function outcomeFailure(outcome, network) {
+    const failure = outcome?.status?.Failure;
+    if (!failure) return null;
+    return rpcErrorMessage({ data: failure }, network);
 }
 
 async function hasFullAccessKey(network, accountId, publicKey) {
@@ -587,13 +821,43 @@ async function hasFullAccessKey(network, accountId, publicKey) {
 
 // MARK: - Sign-in screens
 
-async function promptForPath(current) {
+/// The account types, the recommended one first: the tree of the phone's keys every request then
+/// names. Both trees hold a key at every path of the phone's recovery phrase (NEP-649).
+const ACCOUNT_TYPES = [
+    {
+        keyType: "ml-dsa-65",
+        title: "Quantum-safe",
+        tag: "Recommended",
+        line: "Protected against quantum computers. Address starts with 0u.",
+    },
+    { keyType: "ed25519", title: "Classic (ed25519)", line: "Works with every NEAR app and Ledger." },
+];
+
+/// The connect screen: the account type, one card per type with a line under its name (real radio
+/// inputs, so the arrow keys move the choice), and the derivation path for people who need another
+/// key, the same path for either type. Resolves with `{ path, keyType }`, both stored.
+async function promptForConnection(currentPath, currentKeyType) {
     await window.selector.ui.showIframe();
     return new Promise((resolve, reject) => {
+        const checked = ACCOUNT_TYPES.some((type) => type.keyType === currentKeyType)
+            ? currentKeyType
+            : DEFAULT_KEY_TYPE;
+        const choice = ({ keyType, title, tag, line }) => `
+            <label class="choice" for="type-${keyType}">
+                <input type="radio" name="account-type" id="type-${keyType}" value="${keyType}"${keyType === checked ? " checked" : ""} aria-labelledby="type-${keyType}-title" aria-describedby="type-${keyType}-line">
+                <span class="choice-text">
+                    <span class="choice-title" id="type-${keyType}-title">${escapeHtml(title)}${tag ? ` <span class="tag">${escapeHtml(tag)}</span>` : ""}</span>
+                    <span class="choice-line" id="type-${keyType}-line">${escapeHtml(line)}</span>
+                </span>
+            </label>`;
         const $ = showScreen(`
             ${header("Connect NEAR Signer", "Your iPhone keeps the keys. It shows the account's address for you to approve.")}
+            <p class="field-label" id="type-label">Account type</p>
+            <div class="choices" role="radiogroup" aria-labelledby="type-label">
+                ${ACCOUNT_TYPES.map(choice).join("")}
+            </div>
             <label class="field-label" for="path">Derivation path</label>
-            <input id="path" value="${escapeHtml(current)}" autocomplete="off" spellcheck="false">
+            <input id="path" value="${escapeHtml(currentPath)}" autocomplete="off" spellcheck="false">
             <p class="muted" style="margin:6px 0 0">Which of the phone's keys to use. Keep the default unless you know you need another.</p>
             <p class="error" id="error" aria-live="polite"></p>
             <button class="btn" id="next" type="button">Continue</button>
@@ -602,7 +866,8 @@ async function promptForPath(current) {
         $("next").addEventListener("click", () => {
             try {
                 pathBytes($("path").value);
-                resolve($("path").value.trim());
+                const keyType = document.querySelector('input[name="account-type"]:checked')?.value ?? DEFAULT_KEY_TYPE;
+                resolve({ path: $("path").value.trim(), keyType });
             } catch (error) {
                 $("error").textContent = error.message;
             }
@@ -611,15 +876,20 @@ async function promptForPath(current) {
     });
 }
 
-async function promptForAccount(network, publicKey, implicitAccountId, named) {
+/// `ownAccountId` is the account the key stands for on its own: the implicit account of an
+/// ed25519 key, the universal account of an ML-DSA-65 key.
+async function promptForAccount(network, publicKey, ownAccountId, named) {
     return new Promise((resolve, reject) => {
         const row = (id, note) =>
             `<button class="account" type="button" data-account="${escapeHtml(id)}"><span class="account-name">${escapeHtml(id)}${note ? `<span class="account-note">${note}</span>` : ""}</span><span class="chevron">›</span></button>`;
+        const ownNote = isUniversalAccountId(ownAccountId)
+            ? "Quantum-safe account of this key"
+            : "Implicit account of this key";
         const $ = showScreen(`
             ${header("Choose an account", `Accounts on ${escapeHtml(network)} that hold the phone's key <span class="muted" title="${escapeHtml(publicKey)}">${escapeHtml(shortKey(publicKey))}</span>`)}
             <div class="list" id="list">
                 ${named.map((id) => row(id)).join("")}
-                ${row(implicitAccountId, "Implicit account of this key")}
+                ${row(ownAccountId, ownNote)}
             </div>
             <details${named.length === 0 ? " open" : ""}>
                 <summary>Use another account</summary>
@@ -652,11 +922,53 @@ async function promptForAccount(network, publicKey, implicitAccountId, named) {
     });
 }
 
+/// A universal account that does not exist yet: its first deposit creates it. The id is there to
+/// copy; "Check again" resolves once the person says the deposit was sent (the caller looks the
+/// account up again), Cancel rejects with the explanation.
+async function promptForDeposit(network, accountId) {
+    await window.selector.ui.showIframe();
+    return new Promise((resolve, reject) => {
+        const $ = showScreen(`
+            ${header("Fund the account first", "A quantum-safe account is created by its first deposit. Its first transaction then activates it with the phone's key.")}
+            <label class="field-label" for="account">Send NEAR to this account on ${escapeHtml(network)} from any wallet or exchange (0.1 NEAR covers its storage), then check again:</label>
+            <textarea id="account" class="copyable" rows="2" readonly aria-label="The account id">${escapeHtml(accountId)}</textarea>
+            <button class="btn" id="copy" type="button">Copy the account id</button>
+            <button class="btn" id="check" type="button">I've sent it, check again</button>
+            <p class="error" id="error" aria-live="polite"></p>
+            <button class="btn-text" id="cancel" type="button">Cancel</button>
+        `);
+        $("copy").addEventListener("click", async () => {
+            $("account").select();
+            try {
+                await navigator.clipboard.writeText(accountId);
+                $("copy").textContent = "Copied";
+            } catch {
+                // No clipboard in this sandbox: the id is selected, for the keyboard.
+                $("error").textContent = "The id is selected: copy it with the keyboard.";
+            }
+        });
+        $("check").addEventListener("click", () => resolve());
+        $("cancel").addEventListener("click", () =>
+            reject(
+                new Error(
+                    `Send NEAR to ${accountId} first: the account is created by its first deposit, then it activates itself.`,
+                ),
+            ),
+        );
+    });
+}
+
 // MARK: - The wallet
 
 class NearSignerQRWallet {
     async getDerivationPath() {
         return (await window.selector.storage.get(STORAGE_PATH)) || DEFAULT_PATH;
+    }
+
+    /// The account type the connect screen starts with: the last one chosen, quantum-safe for a
+    /// new connection. Requests for a connected account follow its key instead (signBytes).
+    async getKeyType() {
+        return (await window.selector.storage.get(STORAGE_KEY_TYPE)) || DEFAULT_KEY_TYPE;
     }
 
     async getAccounts() {
@@ -677,22 +989,35 @@ class NearSignerQRWallet {
 
     async connect(params) {
         const network = params?.network || "mainnet";
-        const path = await promptForPath(await this.getDerivationPath());
+        const { path, keyType } = await promptForConnection(await this.getDerivationPath(), await this.getKeyType());
         const keyBytes = await requestFromPhone({
             kind: "publicKey",
             path,
+            keyType,
             title: "Share the address",
             detail: "Your iPhone shares the account's address with this site.",
         });
-        if (keyBytes.length !== 32) throw new Error("The phone did not answer with a public key.");
-        const publicKey = `ed25519:${base58Encode(keyBytes)}`;
-        const implicitAccountId = Array.from(keyBytes, (b) => b.toString(16).padStart(2, "0")).join("");
+        // 32 bytes of ed25519 key, or 1952 of ML-DSA-65, of the type asked for: a phone that does
+        // not know the flag answers with its classic key.
+        if (keyBytes.length !== 32 && keyBytes.length !== 1952) {
+            throw new Error("The phone did not answer with a public key.");
+        }
+        const publicKey = publicKeyString(keyBytes);
+        if (phoneKeyType(publicKey) !== keyType) {
+            throw new Error(
+                keyType === "ml-dsa-65"
+                    ? "The phone answered with a classic key: its NEAR Signer has no quantum-safe accounts yet. Update the app, or connect with Classic (ed25519)."
+                    : "The phone answered with a quantum-safe key, not the classic one asked for.",
+            );
+        }
+        const ownAccountId = accountIdForPublicKey(publicKey);
         await showLoading("Looking up accounts…", `Accounts on ${network} that hold this key`);
-        const named = (await accountsForKey(network, publicKey)).filter((id) => id !== implicitAccountId);
-        const accountId = await promptForAccount(network, publicKey, implicitAccountId, named);
+        const named = (await accountsForKey(network, publicKey)).filter((id) => id !== ownAccountId);
+        const accountId = await promptForAccount(network, publicKey, ownAccountId, named);
         const accounts = [{ accountId, publicKey }];
         await window.selector.storage.set(STORAGE_ACCOUNTS, JSON.stringify(accounts));
         await window.selector.storage.set(STORAGE_PATH, path);
+        await window.selector.storage.set(STORAGE_KEY_TYPE, keyType);
         if (params?.addFunctionCallKey) {
             await this.addFunctionCallKey(params.addFunctionCallKey, accountId, publicKey, path, network);
         }
@@ -703,6 +1028,7 @@ class NearSignerQRWallet {
     async addFunctionCallKey(keyParams, accountId, publicKey, path, network) {
         const { contractId, publicKey: appKey, allowMethods, gasAllowance } = keyParams;
         const methodNames = allowMethods?.anyMethod ? [] : (allowMethods?.methodNames ?? []);
+        await this.ensureActivated(network, { accountId, publicKey }, path);
         const { accessKey, block } = await accessKeyAndBlock(network, accountId, publicKey);
         const transaction = buildTransaction({
             signerId: accountId,
@@ -734,13 +1060,72 @@ class NearSignerQRWallet {
         await sendTransaction(network, withSignature(transaction, signature));
     }
 
-    /// Asks the phone for a signature over `bytes` and checks it.
+    /// Asks the phone for a signature over `bytes` by the account's key, `publicKey`, whose type
+    /// names the tree at `path`, and checks it: 64 bytes for an ed25519 key, verified here when
+    /// the browser can; 3309 for an ML-DSA-65 key, which WebCrypto cannot verify, so the phone is
+    /// trusted and the network verifies.
     async signBytes(kind, bytes, path, publicKey, title, detail, account) {
-        const signature = await requestFromPhone({ kind, path, payload: bytes, title, detail, account });
-        if (signature.length !== 64) throw new Error("The phone did not answer with a signature.");
+        const signature = await requestFromPhone({
+            kind,
+            path,
+            keyType: phoneKeyType(publicKey),
+            payload: bytes,
+            title,
+            detail,
+            account,
+        });
+        const key = publicKeyBytes(publicKey);
+        const expected = key[0] === 2 ? 3309 : 64;
+        if (signature.length !== expected) throw new Error("The phone did not answer with a signature for this key.");
         const prefix = kind === "nep413" ? NEP413_PREFIX : kind === "nep366" ? NEP366_PREFIX : new Uint8Array(0);
-        await verifySignature(publicKeyBytes(publicKey).subarray(1), await sha256(concat(prefix, bytes)), signature);
+        if (key[0] === 0) await verifySignature(key.subarray(1), await sha256(concat(prefix, bytes)), signature);
         return signature;
+    }
+
+    /// Before a universal account's first transaction or delegate action: nothing for any other
+    /// account, or for one that is active. One that does not exist yet needs a deposit, asked for
+    /// on the screen; one that is funded but uninitialized gets its bootstrap transaction (NEP-655):
+    /// signer and receiver the account itself, the key the phone's, the nonce the one the deposit
+    /// set, and one action, UniversalStateInit with the key-only state init the id was derived
+    /// from. The phone shows it as "Activate the account"; once it is final, the app's request
+    /// goes on with a fresh nonce.
+    async ensureActivated(network, account, path) {
+        if (!isUniversalAccountId(account.accountId)) return;
+        await showLoading("Checking the account…");
+        let state = await universalAccountState(network, account.accountId);
+        while (state.state === "missing") {
+            await promptForDeposit(network, account.accountId);
+            await showLoading("Checking the account…");
+            state = await universalAccountState(network, account.accountId);
+        }
+        if (state.state !== "uninitialized") return;
+        const stateInit = keyOnlyStateInit(publicKeyHandleBytes(account.publicKey));
+        if (universalAccountId(stateInit) !== account.accountId) {
+            throw new Error(`${account.accountId} is not the account of the phone's key: it can't activate it.`);
+        }
+        const block = await rpc(network, "block", { finality: "final" });
+        const transaction = buildTransaction({
+            signerId: account.accountId,
+            publicKey: account.publicKey,
+            nonce: state.bootstrapNonce + 1n,
+            receiverId: account.accountId,
+            blockHash: block.header.hash,
+            actions: [{ type: "UniversalStateInit", params: { stateInit, deposit: 0n } }],
+        });
+        const signature = await this.signBytes(
+            "transaction",
+            transaction,
+            path,
+            account.publicKey,
+            "Activate the account",
+            "The account's first transaction sets it up with the phone's key, once. The app's request comes next.",
+            account.accountId,
+        );
+        await showLoading("Activating the account…", "Waiting for the network");
+        const outcome = await sendTransaction(network, withSignature(transaction, signature));
+        const failure = outcomeFailure(outcome, network);
+        if (failure) throw new Error(`Activating the account failed: ${failure}`);
+        await waitForAccessKey(network, account.accountId, account.publicKey);
     }
 
     async signIn(params) {
@@ -782,6 +1167,7 @@ class NearSignerQRWallet {
     async signOut() {
         await window.selector.storage.remove(STORAGE_ACCOUNTS);
         await window.selector.storage.remove(STORAGE_PATH);
+        await window.selector.storage.remove(STORAGE_KEY_TYPE);
         return true;
     }
 
@@ -791,6 +1177,7 @@ class NearSignerQRWallet {
         const path = await this.getDerivationPath();
         let { nonce, blockHash } = params;
         if (nonce == null || blockHash == null) {
+            await this.ensureActivated(network, account, path);
             await showLoading("Preparing the transaction…");
             const { accessKey, block } = await accessKeyAndBlock(network, account.accountId, account.publicKey);
             nonce ??= BigInt(accessKey.nonce) + 1n;
@@ -824,6 +1211,12 @@ class NearSignerQRWallet {
     async signAndSendTransactions(params) {
         const [account] = await this.ensureAccounts();
         const network = params.network || "mainnet";
+        try {
+            await this.ensureActivated(network, account, await this.getDerivationPath());
+        } catch (error) {
+            window.selector.ui.hideIframe();
+            throw error;
+        }
         const { accessKey, block } = await accessKeyAndBlock(network, account.accountId, account.publicKey);
         let nonce = BigInt(accessKey.nonce);
         const results = [];
@@ -846,11 +1239,14 @@ class NearSignerQRWallet {
         const [account] = await this.ensureAccounts();
         const network = params.network || "mainnet";
         const path = await this.getDerivationPath();
-        const { accessKey, block } = await accessKeyAndBlock(network, account.accountId, account.publicKey);
-        let nonce = BigInt(accessKey.nonce);
-        const maxBlockHeight = BigInt(block.header.height) + MAX_BLOCK_HEIGHT_INCREMENT;
         const signedDelegateActions = [];
         try {
+            // A relayer's transaction carries the delegate action, but the account's key must
+            // be on the chain for it: an uninitialized universal account activates first.
+            await this.ensureActivated(network, account, path);
+            const { accessKey, block } = await accessKeyAndBlock(network, account.accountId, account.publicKey);
+            let nonce = BigInt(accessKey.nonce);
+            const maxBlockHeight = BigInt(block.header.height) + MAX_BLOCK_HEIGHT_INCREMENT;
             for (const { receiverId, actions } of params.delegateActions) {
                 nonce += 1n;
                 const delegate = buildDelegateAction({

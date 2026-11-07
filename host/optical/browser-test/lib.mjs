@@ -8,11 +8,14 @@
 //   npx --yes playwright@1.56.1 install chromium       # or CHROME_BIN=/path/to/chrome
 //   node test-index.mjs && node test-dapp.mjs && node test-dapp-edges.mjs
 //
+// test-dapp-ble.mjs, test-answer-loop.mjs and test-dapp-pq.mjs (testnet, see its header) run the
+// same way.
+//
 import { chromium } from "playwright-core";
 import { PNG } from "pngjs";
 import jsQR from "jsqr";
 import { spawn } from "node:child_process";
-import { Receiver } from "../optical.mjs";
+import { Receiver, ResponseReceiver, parseResponse } from "../optical.mjs";
 
 const qrcode = (await import("../vendor/qrcode-generator.js")).default;
 
@@ -70,20 +73,39 @@ export async function collectRequest(frame, { selector = "#code", timeoutMs = 60
     );
 }
 
-/// The phone, played by near-signer-sim: feeds it the frames, returns the answer text.
-export function signWithSim(frames) {
+/// The phone, played by near-signer-sim: feeds it the frames, returns the answer text. `simArgs`
+/// go after `optical --auto-approve` (such as `--seed-phrase`); the key type is the one the
+/// request names, as on the phone (instruction bit 0x40: the ML-DSA-65 key at the path).
+export function signWithSim(frames, simArgs = []) {
     return new Promise((resolve, reject) => {
-        const sim = spawn(SIM, ["optical", "--auto-approve"], { stdio: ["pipe", "pipe", "pipe"] });
+        const sim = spawn(SIM, ["optical", "--auto-approve", ...simArgs], { stdio: ["pipe", "pipe", "pipe"] });
         let out = "";
         let err = "";
         sim.stdout.on("data", (d) => (out += d));
         sim.stderr.on("data", (d) => (err += d));
         sim.on("close", (code) =>
-            code === 0 ? resolve(out.trim()) : reject(new Error(`sim exit ${code}: ${err.slice(-400)}`)),
+            code === 0 ? resolve(answerText(out)) : reject(new Error(`sim exit ${code}: ${err.slice(-400)}`)),
         );
         sim.stdin.write(frames.join("\n") + "\n");
         sim.stdin.end();
     });
+}
+
+/// The answer's text in what the simulator printed: the base32 line, or the frames of a loop
+/// (`NSR1:` lines, for an answer longer than one code) assembled into it.
+function answerText(output) {
+    const lines = output
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+    const single = lines.find((line) => parseResponse(line));
+    if (single) return single;
+    const reader = new ResponseReceiver();
+    for (const line of lines) {
+        const outcome = reader.receive(line);
+        if (outcome.kind === "complete") return outcome.text;
+    }
+    return output.trim();
 }
 
 export async function shot(page, name) {
@@ -135,7 +157,9 @@ export async function fakeCamera(context) {
             qr.addData(window.__cameraCode, "Alphanumeric");
             qr.make();
             const n = qr.getModuleCount();
-            const px = 6;
+            // 6 pixels a module, less for a code too big for the frame (a frame of the phone's
+            // answer loop, around 90 modules across).
+            const px = Math.max(2, Math.min(6, Math.floor(440 / (n + 8))));
             const left = 320 - (n * px) / 2;
             const top = 240 - (n * px) / 2;
             context.fillStyle = "#fff";

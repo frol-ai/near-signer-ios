@@ -131,7 +131,7 @@ struct AdvancedSettingsView: View {
                 Toggle("Strict Face ID", isOn: Binding(
                     get: { model.strictBiometrics }, set: { value in Task { await model.setStrictBiometrics(value) } }))
             } footer: {
-                Text("Only Face ID (no passcode) can sign or weaken security settings, so someone who learns your passcode can't use the wallet. The Secure Enclave enforces it, even after reinstalling the app. If the enrolled faces change, the wallets stop working for good: remove them and restore from their recovery phrases. Don't turn this on for an imported private key you have no copy of.")
+                Text("Only Face ID (no passcode) can sign or weaken security settings, so someone who learns your passcode can't use the wallet. The Secure Enclave enforces it, even after reinstalling the app. If the enrolled faces change, the wallets stop working for good: remove them and restore from their recovery phrases. Don't turn this on for an imported private key you have no copy of. A Secure Enclave key keeps the setting it was created with: it can't be made again.")
             }
 
             Section("Compatibility") {

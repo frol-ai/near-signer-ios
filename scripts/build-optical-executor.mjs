@@ -12,9 +12,11 @@
 //   host/optical/vendor/qrcode-generator.js   QR generator (MIT), unchanged
 //   host/optical/vendor/jsQR.js               QR reader (Apache-2.0), unchanged
 //   host/optical/optical.mjs                  the codec
-//   host/optical/borsh.mjs                    transactions, delegate actions, NEP-413 payloads
+//   host/optical/sha3.mjs                     SHA3-256, for ML-DSA-65 key handles and universal account ids
+//   host/optical/borsh.mjs                    transactions, delegate actions, NEP-413 payloads, keys and account ids
 //   host/optical/qr.mjs                       drawing
 //   host/optical/scan.mjs                     reading the phone's answer with a camera or from a photo
+//   host/optical/executor/ble.js              the Bluetooth transport (Web Bluetooth, Ledger protocol)
 //   host/optical/executor/main.js             the executor itself
 //   host/optical/executor/camera.html, camera.js   the camera page
 
@@ -67,9 +69,11 @@ write(
         "// ---- vendor/jsQR.js",
         read("vendor/jsQR.js"),
         plain("optical.mjs"),
+        plain("sha3.mjs"),
         plain("borsh.mjs"),
         qr,
         plain("scan.mjs"),
+        plain("executor/ble.js"),
         plain("executor/main.js"),
         "})();",
         "",

@@ -1,7 +1,39 @@
 // Borsh encodings of what a wallet signs: Transaction (V0), DelegateAction (NEP-366) and the
-// NEP-413 payload, from near-connect's action objects. No dependencies; Node and browsers.
+// NEP-413 payload, from near-connect's action objects; and the keys and account ids around them,
+// including ML-DSA-65 keys (NEP-645) and the universal accounts they live in (NEP-655). No
+// dependencies; Node and browsers.
+
+import { base32Encode } from "./optical.mjs";
+import { sha3_256 } from "./sha3.mjs";
 
 const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// Key types by their borsh tag: the prefix of the string form, and the length of the key and of
+/// a signature. The chain lists an ML-DSA-65 key by its handle, `ml-dsa-65-hash:` (see
+/// `mlDsa65Handle`); transactions, AddKey, DeleteKey and `view_access_key` take the full key.
+export const KEY_TYPES = [
+    { tag: 0, prefix: "ed25519", keyLength: 32, signatureLength: 64 },
+    { tag: 1, prefix: "secp256k1", keyLength: 64, signatureLength: 65 },
+    { tag: 2, prefix: "ml-dsa-65", keyLength: 1952, signatureLength: 3309 },
+];
+
+function keyTypeByPrefix(prefix) {
+    return KEY_TYPES.find((type) => type.prefix === prefix);
+}
+
+function keyTypeByTag(tag) {
+    return KEY_TYPES.find((type) => type.tag === tag);
+}
+
+/// The key type of a raw key, by its length; undefined for any other length.
+export function keyTypeOfKey(bytes) {
+    return KEY_TYPES.find((type) => type.keyLength === bytes.length);
+}
+
+/// The key type of a raw signature, by its length; undefined for any other length.
+export function keyTypeOfSignature(bytes) {
+    return KEY_TYPES.find((type) => type.signatureLength === bytes.length);
+}
 
 export function base58Encode(bytes) {
     let value = 0n;
@@ -37,13 +69,69 @@ export function base58Decode(text) {
     return Uint8Array.from(bytes);
 }
 
-/// "ed25519:…" or "secp256k1:…" as the borsh PublicKey (key type, then the key).
+/// "ed25519:…", "secp256k1:…" or "ml-dsa-65:…" as the borsh PublicKey (key type, then the key).
 export function publicKeyBytes(text) {
-    const [type, encoded] = text.includes(":") ? text.split(":", 2) : ["ed25519", text];
+    const [prefix, encoded] = text.includes(":") ? text.split(":", 2) : ["ed25519", text];
+    const type = keyTypeByPrefix(prefix);
     const key = base58Decode(encoded);
-    if (type === "ed25519" && key.length === 32) return concat(Uint8Array.of(0), key);
-    if (type === "secp256k1" && key.length === 64) return concat(Uint8Array.of(1), key);
-    throw new Error(`bad public key: ${text}`);
+    if (!type || key.length !== type.keyLength) throw new Error(`bad public key: ${text}`);
+    return concat(Uint8Array.of(type.tag), key);
+}
+
+/// The string form of a raw key, its prefix chosen by the key's length: 32 bytes are ed25519,
+/// 64 secp256k1, 1952 ML-DSA-65.
+export function publicKeyString(bytes) {
+    const type = keyTypeOfKey(bytes);
+    if (!type) throw new Error(`a public key is 32, 64 or 1952 bytes, not ${bytes.length}`);
+    return `${type.prefix}:${base58Encode(bytes)}`;
+}
+
+/// The handle of an ML-DSA-65 key, what the chain stores and lists as `ml-dsa-65-hash:…`:
+/// SHA3-256 of "near:ml-dsa-65-pubkey-hash:v1" followed by the raw 1952-byte key.
+export function mlDsa65Handle(publicKey) {
+    if (!(publicKey instanceof Uint8Array) || publicKey.length !== 1952) {
+        throw new Error("an ML-DSA-65 key is 1952 bytes");
+    }
+    return sha3_256(concat(new TextEncoder().encode("near:ml-dsa-65-pubkey-hash:v1"), publicKey));
+}
+
+/// The borsh PublicKeyHandle of a key, as a universal account's state init names its keys: tag 0
+/// and the 32 bytes of an ed25519 key, tag 1 and the 64 of a secp256k1 key, tag 3 and the 32-byte
+/// handle of an ML-DSA-65 key (tag 2 never appears in a handle).
+export function publicKeyHandleBytes(keyText) {
+    const bytes = publicKeyBytes(keyText);
+    const key = bytes.subarray(1);
+    return bytes[0] === 2 ? concat(Uint8Array.of(3), mlDsa65Handle(key)) : concat(Uint8Array.of(bytes[0]), key);
+}
+
+/// The canonical state init of a universal account that holds one key and nothing else, borsh
+/// `UniversalStateInit::V1 { code: None, data: {}, access_keys: {handle} }`: 43 bytes for an
+/// ML-DSA-65 handle.
+export function keyOnlyStateInit(handleBytes) {
+    return new Writer().u8(0).u8(0).u32(0).u32(1).raw(handleBytes).build();
+}
+
+const UNIVERSAL_ID = /^0u[0-9a-hjkmnp-tv-z]{51}[0g]$/;
+
+/// The id of the universal account a state init creates: "0u" and the Crockford base32 (lower
+/// case, 52 symbols) of SHA3-256 of the raw state init bytes.
+export function universalAccountId(rawStateInit) {
+    return `0u${base32Encode(sha3_256(rawStateInit)).toLowerCase()}`;
+}
+
+/// Whether a string has the shape of a universal account id: 54 characters, "0u" and 52 symbols
+/// of Crockford base32 whose last one carries four padding bits, so it is "0" or "g".
+export function isUniversalAccountId(text) {
+    return typeof text === "string" && UNIVERSAL_ID.test(text);
+}
+
+/// The account a key stands for on its own: the implicit account (the key in hex) of an ed25519
+/// key, the universal account of a key-only state init of an ML-DSA-65 key.
+export function accountIdForPublicKey(keyText) {
+    const bytes = publicKeyBytes(keyText);
+    if (bytes[0] === 0) return Array.from(bytes.subarray(1), (b) => b.toString(16).padStart(2, "0")).join("");
+    if (bytes[0] === 2) return universalAccountId(keyOnlyStateInit(publicKeyHandleBytes(keyText)));
+    throw new Error(`no account of its own for ${keyText.split(":")[0]} keys`);
 }
 
 export function concat(...parts) {
@@ -161,6 +249,17 @@ export function actionBytes(action) {
             return w.u8(6).raw(publicKeyBytes(p.publicKey)).build();
         case "DeleteAccount":
             return w.u8(7).string(p.beneficiaryId).build();
+        case "UniversalStateInit": {
+            // The first action of a universal account's bootstrap transaction (NEP-655): the raw
+            // state init bytes the account id was derived from, and a deposit that tops up its
+            // storage staking.
+            if (!(p.stateInit instanceof Uint8Array)) throw new Error("UniversalStateInit needs stateInit bytes");
+            return w
+                .u8(15)
+                .bytes(p.stateInit)
+                .u128(p.deposit ?? 0n)
+                .build();
+        }
         default:
             throw new Error(`unsupported action type: ${action.type}`);
     }
@@ -213,27 +312,129 @@ export function nep413Payload({ message, recipient, nonce, callbackUrl }) {
     return w.build();
 }
 
-/// A signed transaction or delegate action: the bytes, then the ed25519 signature.
+/// A signed transaction or delegate action: the bytes, then the signature as borsh Signature,
+/// its tag from its length (64 bytes ed25519, 3309 ML-DSA-65; the phone signs with nothing else).
 export function withSignature(bytes, signature) {
-    if (signature.length !== 64) throw new Error("signature must be 64 bytes");
-    return concat(bytes, Uint8Array.of(0), signature);
+    const type = keyTypeOfSignature(signature);
+    if (!type || type.tag === 1) {
+        throw new Error(`a signature is 64 (ed25519) or 3309 (ML-DSA-65) bytes, not ${signature.length}`);
+    }
+    return concat(bytes, Uint8Array.of(type.tag), signature);
 }
 
 function readU32LE(bytes, offset) {
     return (bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0;
 }
 
-/// The ed25519 key a borsh Transaction names (after the signer id), or null for another key type.
-export function transactionPublicKey(tx) {
-    const offset = 4 + readU32LE(tx, 0);
-    if (tx.length < offset + 33 || tx[offset] !== 0) return null;
-    return tx.subarray(offset + 1, offset + 33);
+/// The raw key of the borsh PublicKey at `offset`, or null when the tag is unknown or the key
+/// runs past the end (or, with `exact`, does not end exactly there).
+function publicKeyAt(bytes, offset, exact = false) {
+    if (offset >= bytes.length) return null;
+    const type = keyTypeByTag(bytes[offset]);
+    if (!type) return null;
+    const end = offset + 1 + type.keyLength;
+    if (end > bytes.length || (exact && end !== bytes.length)) return null;
+    return bytes.subarray(offset + 1, end);
 }
 
-/// The ed25519 key a borsh DelegateAction names (its last field), or null for another key type.
+/// The raw key a borsh Transaction names (after the signer id): 32 bytes for ed25519, 1952 for
+/// ML-DSA-65; null for another key type.
+export function transactionPublicKey(tx) {
+    if (tx.length < 4) return null;
+    return publicKeyAt(tx, 4 + readU32LE(tx, 0));
+}
+
+/// Reads borsh fields in order, to walk past them; throws past the end.
+class Reader {
+    constructor(data) {
+        this.data = data;
+        this.offset = 0;
+    }
+
+    skip(count) {
+        if (this.offset + count > this.data.length) throw new RangeError("borsh: past the end");
+        this.offset += count;
+    }
+
+    u8() {
+        this.skip(1);
+        return this.data[this.offset - 1];
+    }
+
+    u32() {
+        this.skip(4);
+        return readU32LE(this.data, this.offset - 4);
+    }
+
+    bytes() {
+        this.skip(this.u32());
+    }
+
+    publicKey() {
+        const type = keyTypeByTag(this.u8());
+        if (!type) throw new RangeError("borsh: unknown key type");
+        this.skip(type.keyLength);
+    }
+
+    /// Past one Action of the kinds `actionBytes` writes; throws on any other.
+    action() {
+        switch (this.u8()) {
+            case 0: // CreateAccount
+                return;
+            case 1: // DeployContract
+            case 7: // DeleteAccount
+                return this.bytes();
+            case 2: // FunctionCall: method name, args, gas, deposit
+                this.bytes();
+                this.bytes();
+                return this.skip(24);
+            case 3: // Transfer
+                return this.skip(16);
+            case 4: // Stake
+                this.skip(16);
+                return this.publicKey();
+            case 5: {
+                // AddKey: key, nonce, permission (FunctionCall: allowance, receiver, method names)
+                this.publicKey();
+                this.skip(8);
+                if (this.u8() !== 0) return;
+                if (this.u8() === 1) this.skip(16);
+                this.bytes();
+                const names = this.u32();
+                for (let i = 0; i < names; i++) this.bytes();
+                return;
+            }
+            case 6: // DeleteKey
+                return this.publicKey();
+            case 15: // UniversalStateInit
+                this.bytes();
+                return this.skip(16);
+            default:
+                throw new RangeError("borsh: unknown action");
+        }
+    }
+}
+
+/// The raw key a borsh DelegateAction names (its last field), 32 bytes for ed25519 or 1952 for
+/// ML-DSA-65; null for another key type. The key's length follows from its tag, which sits after
+/// the actions, so they are walked; an action this file does not know leaves the tail to decide:
+/// an ed25519 tag 33 bytes before the end, else an ML-DSA-65 tag 1953 bytes before it.
 export function delegatePublicKey(delegate) {
-    if (delegate.length < 33 || delegate[delegate.length - 33] !== 0) return null;
-    return delegate.subarray(delegate.length - 32);
+    try {
+        const reader = new Reader(delegate);
+        reader.bytes();
+        reader.bytes();
+        const count = reader.u32();
+        for (let i = 0; i < count; i++) reader.action();
+        reader.skip(16);
+        return publicKeyAt(delegate, reader.offset, true);
+    } catch {
+        for (const type of [keyTypeByTag(0), keyTypeByTag(2)]) {
+            const offset = delegate.length - 1 - type.keyLength;
+            if (offset >= 0 && delegate[offset] === type.tag) return delegate.subarray(offset + 1);
+        }
+        return null;
+    }
 }
 
 export const NEP413_PREFIX = Uint8Array.of(0x9d, 0x01, 0x00, 0x80); // (2^31 + 413) little-endian

@@ -1,11 +1,15 @@
 import Foundation
 
-/// One secret on the device: a recovery phrase (many accounts, one per derivation path) or an
-/// imported private key (a single account). Holds public data only; the secret stays in the vault.
+/// One secret on the device: a recovery phrase (many accounts, one per derivation path), an
+/// imported private key (a single account), or a quantum-safe key made in the Secure Enclave (a
+/// single account, no phrase: the key never leaves the chip). Holds public data only; the secret
+/// stays in the vault.
 public struct Wallet: Codable, Identifiable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
         case recoveryPhrase
         case privateKey
+        /// An ML-DSA-65 key created in and bound to the Secure Enclave.
+        case secureEnclave
     }
 
     public var id: UUID
@@ -16,15 +20,20 @@ public struct Wallet: Codable, Identifiable, Equatable, Sendable {
     /// Account 1's public key, fixed when the wallet is added: identifies the secret even after
     /// accounts are hidden. Absent in lists written by older builds.
     public var fingerprint: Data?
+    /// How many words the recovery phrase has: fewer than 18 cap a quantum-safe key's strength
+    /// below ML-DSA-65's own (NEP-649), which the app says. Nil for lists written before this was
+    /// recorded, and for wallets without a phrase.
+    public var phraseWords: Int?
 
     public init(id: UUID = UUID(), name: String = "", kind: Kind, createdAt: Date = Date(), book: AccountBook = AccountBook(),
-                fingerprint: Data? = nil) {
+                fingerprint: Data? = nil, phraseWords: Int? = nil) {
         self.id = id
         self.name = name
         self.kind = kind
         self.createdAt = createdAt
         self.book = book
         self.fingerprint = fingerprint
+        self.phraseWords = phraseWords
     }
 
     public var accounts: [Account] { book.accounts }
@@ -32,9 +41,28 @@ public struct Wallet: Codable, Identifiable, Equatable, Sendable {
     /// More accounts need more derivation paths, which only a recovery phrase has.
     public var canAddAccounts: Bool { kind == .recoveryPhrase || book.accounts.isEmpty }
 
-    /// The account that answers a host request for `path`. An imported key answers every path.
+    /// Whether this wallet can derive quantum-safe accounts: any recovery phrase can (NEP-649).
+    public var canHaveQuantumSafeAccounts: Bool { kind == .recoveryPhrase }
+
+    /// A phrase shorter than 18 words: its quantum-safe keys are only as strong as its entropy
+    /// (NIST category 1 for 12 words).
+    public var hasShortPhrase: Bool { kind == .recoveryPhrase && (phraseWords ?? 24) < 18 }
+
+    /// The key type of a single-key wallet; nil for a recovery phrase, which has both trees.
+    public var singleKeyType: KeyType? {
+        switch kind {
+        case .recoveryPhrase: return nil
+        case .privateKey: return book.accounts.first?.keyType ?? .ed25519
+        case .secureEnclave: return .mlDsa65
+        }
+    }
+
+    /// The account that answers a host request for `path`. A single key (imported or made in the
+    /// Secure Enclave) answers every path of its own tree, and none of the other.
     public func account(for path: BIP32Path) -> Account? {
-        kind == .privateKey ? book.accounts.first : book.account(for: path)
+        if kind == .recoveryPhrase { return book.account(for: path) }
+        guard let only = book.accounts.first, only.keyType == path.keyType else { return nil }
+        return only
     }
 
     /// Account 1's key identifies the secret: two wallets with the same one are the same wallet.
@@ -75,7 +103,12 @@ public struct WalletList: Codable, Equatable, Sendable {
     }
 
     public func nextDefaultName(for kind: Wallet.Kind) -> String {
-        let base = kind == .recoveryPhrase ? "Wallet" : "Imported key"
+        let base: String
+        switch kind {
+        case .recoveryPhrase: base = "Wallet"
+        case .privateKey: base = "Imported key"
+        case .secureEnclave: base = "Secure Enclave key"
+        }
         let names = Set(wallets.map(\.name))
         var index = wallets.filter { $0.kind == kind }.count + 1
         while names.contains("\(base) \(index)") { index += 1 }
@@ -184,7 +217,7 @@ public struct WalletList: Codable, Equatable, Sendable {
         return activeWallet
     }
 
-    /// The wallet and account that own an `ed25519:…` public key.
+    /// The wallet and account that own an `ed25519:…` or `ml-dsa-65:…` public key.
     public func owner(ofPublicKey publicKey: String) -> (wallet: Wallet, account: Account)? {
         for wallet in wallets {
             if let account = wallet.accounts.first(where: { $0.publicKeyString == publicKey }) { return (wallet, account) }

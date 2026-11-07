@@ -1,8 +1,14 @@
 //! The computer's side of NEAR Signer's camera transfer: a request becomes a loop of QR codes
-//! for the phone's camera, and the phone's answer, one QR code (or its typed text), becomes a
-//! signature or a public key. The wire format is in the near-signer repository's README,
-//! "Camera transfer (QR codes)"; the Swift core and `host/optical/` (JavaScript) implement the
-//! same bytes.
+//! for the phone's camera, and the phone's answer, one QR code (or its typed text; a loop of
+//! codes for an answer too long for one), becomes a signature or a public key. The wire format
+//! is in the near-signer repository's README, "Camera transfer (QR codes)"; the Swift core and
+//! `host/optical/` (JavaScript) implement the same bytes.
+//!
+//! A recovery phrase holds two trees of keys at the same paths: ed25519 (SLIP-10, as a Ledger
+//! derives) and ML-DSA-65 (post-quantum, NEP-649). A request names the tree with its
+//! [`Request::key_type`] (bit `0x40` of the instruction byte), and the answer is typed by its
+//! length ([`Response::key_type`]). [`account_id`] gives the account an ML-DSA-65 key controls,
+//! its universal account id (NEP-655), as [`public_key_text`] gives the key's text form.
 //!
 //! [`terminal::run`] does the whole exchange in a terminal. The pieces are public for tools
 //! that draw the codes themselves.
@@ -12,8 +18,18 @@ use std::fmt;
 
 /// Every request code starts with it.
 pub const FRAME_PREFIX: &str = "NS1:";
+/// Every code of a multi-code answer starts with it; the frames are otherwise the request's.
+pub const RESPONSE_FRAME_PREFIX: &str = "NSR1:";
+/// The fragment size the phone uses for a multi-code answer.
+pub const RESPONSE_FRAGMENT_SIZE: usize = 600;
 /// The most bytes one frame carries.
 pub const MAX_FRAGMENT_SIZE: usize = 1200;
+pub const ED25519_PUBLIC_KEY_LENGTH: usize = 32;
+pub const ED25519_SIGNATURE_LENGTH: usize = 64;
+pub const ML_DSA_65_PUBLIC_KEY_LENGTH: usize = 1952;
+pub const ML_DSA_65_SIGNATURE_LENGTH: usize = 3309;
+/// What NEAR hashes with the raw ML-DSA-65 key to get the handle the chain stores.
+pub const ML_DSA_65_HANDLE_DOMAIN: &[u8] = b"near:ml-dsa-65-pubkey-hash:v1";
 /// The Bluetooth payload limit plus the instruction and path in front of it.
 pub const MAX_MESSAGE_LENGTH: usize = 1_600_021;
 const MAX_FRAGMENT_COUNT: usize = 65_535;
@@ -25,6 +41,9 @@ const HARDENED: u32 = 0x8000_0000;
 /// Set on the instruction byte when the payload is sent compressed (raw DEFLATE after a u32
 /// length).
 const COMPRESSED_FLAG: u8 = 0x80;
+/// Set on the instruction byte when the request is for the phrase's ML-DSA-65 tree (NEP-649);
+/// without it, the ed25519 tree. The Bluetooth APDUs carry the same bit in P1.
+const ML_DSA_65_FLAG: u8 = 0x40;
 /// The most a payload may inflate to: the Bluetooth limit.
 const MAX_PAYLOAD_LENGTH: usize = 1_600_000;
 /// Payloads shorter than this are never worth compressing.
@@ -365,7 +384,7 @@ fn status_message(status: u16) -> &'static str {
         0x9000 => "OK",
         0x6985 => "rejected on the phone",
         0xB005 => "the phone could not decode the request",
-        0xB00B => "bad derivation path",
+        0xB00B => "bad derivation path, or no key of the requested type on the phone",
         0xB00D => "the transaction's key is not the phone's key at that path",
         0x5515 => "no key on the phone",
         0x6A80 => "invalid data",
@@ -427,7 +446,7 @@ fn xor_into(target: &mut [u8], other: &[u8]) {
     }
 }
 
-/// One QR code of a request, decoded.
+/// One QR code of a transfer, decoded: a request's (`NS1:`) or a multi-code answer's (`NSR1:`).
 struct Frame {
     session_id: u32,
     length: usize,
@@ -438,9 +457,10 @@ struct Frame {
 }
 
 impl Frame {
-    /// None unless `text` is a well-formed frame within the limits; other QR codes give None.
-    fn parse(text: &str) -> Option<Self> {
-        let encoded = text.strip_prefix(FRAME_PREFIX)?;
+    /// None unless `text` starts with `prefix` and is a well-formed frame within the limits;
+    /// other QR codes, and frames with the other prefix, give None.
+    fn parse(text: &str, prefix: &str) -> Option<Self> {
+        let encoded = text.strip_prefix(prefix)?;
         let bytes = base45::decode(encoded)?;
         if bytes.len() < HEADER_LENGTH || bytes[0] != FRAME_TYPE {
             return None;
@@ -464,7 +484,7 @@ impl Frame {
         self.length.div_ceil(self.fragment_size)
     }
 
-    fn text(&self) -> String {
+    fn text(&self, prefix: &str) -> String {
         let mut bytes = Vec::with_capacity(HEADER_LENGTH + self.data.len());
         bytes.push(FRAME_TYPE);
         push_u32(&mut bytes, self.session_id);
@@ -474,13 +494,15 @@ impl Frame {
         push_u32(&mut bytes, self.crc);
         push_u32(&mut bytes, self.sequence);
         bytes.extend_from_slice(&self.data);
-        format!("{FRAME_PREFIX}{}", base45::encode(&bytes))
+        format!("{prefix}{}", base45::encode(&bytes))
     }
 }
 
-/// The computer's side: splits a message into fragments and produces frame after frame, for as
-/// long as the phone needs.
+/// The sending side: splits a message into fragments and produces frame after frame, for as
+/// long as the other side needs. The computer sends requests (`NS1:`); the phone sends answers
+/// too long for one code the same way under `NSR1:` ([`Sender::with_prefix`]).
 pub struct Sender {
+    prefix: String,
     session_id: u32,
     fragment_size: usize,
     length: usize,
@@ -489,8 +511,20 @@ pub struct Sender {
 }
 
 impl Sender {
-    /// A message shorter than `fragment_size` is sent as one fragment of its own length.
+    /// Request frames (`NS1:`). A message shorter than `fragment_size` is sent as one fragment
+    /// of its own length.
     pub fn new(message: Vec<u8>, session_id: u32, fragment_size: usize) -> Result<Self, Error> {
+        Self::with_prefix(message, session_id, fragment_size, FRAME_PREFIX)
+    }
+
+    /// Frames starting with `prefix`: [`FRAME_PREFIX`] for a request, [`RESPONSE_FRAME_PREFIX`]
+    /// for an answer.
+    pub fn with_prefix(
+        message: Vec<u8>,
+        session_id: u32,
+        fragment_size: usize,
+        prefix: &str,
+    ) -> Result<Self, Error> {
         if message.is_empty() || message.len() > MAX_MESSAGE_LENGTH {
             return Err(Error::MessageTooLong(message.len()));
         }
@@ -507,6 +541,7 @@ impl Sender {
         let mut padded = message;
         padded.resize(count * fragment_size, 0);
         Ok(Sender {
+            prefix: prefix.to_string(),
             session_id,
             fragment_size,
             length,
@@ -517,6 +552,11 @@ impl Sender {
 
     pub fn session_id(&self) -> u32 {
         self.session_id
+    }
+
+    /// What every frame text starts with.
+    pub fn prefix(&self) -> &str {
+        &self.prefix
     }
 
     /// K: how many fragments the message takes.
@@ -547,7 +587,7 @@ impl Sender {
             sequence,
             data,
         }
-        .text()
+        .text(&self.prefix)
     }
 }
 
@@ -566,7 +606,7 @@ pub struct Progress {
 /// What one received code did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Not an `NS1:` frame: another QR code in view. Ignore silently.
+    /// Not a frame with the receiver's prefix: another QR code in view. Ignore silently.
     NotAFrame,
     /// The frame carried nothing new.
     Duplicate,
@@ -594,10 +634,11 @@ struct Mixed {
     data: Vec<u8>,
 }
 
-/// The receiving side (the phone's, or a test's): fed the text of every QR code seen, it recovers
-/// the message by peeling. Mirrors the Swift receiver rule for rule.
-#[derive(Default)]
+/// The receiving side (the phone's for a request, the computer's for a multi-code answer, or a
+/// test's): fed the text of every QR code seen, it recovers the message by peeling. Mirrors the
+/// Swift receiver rule for rule.
 pub struct Receiver {
+    prefix: String,
     session: Option<Session>,
     known: Vec<Option<Vec<u8>>>,
     known_count: usize,
@@ -608,13 +649,41 @@ pub struct Receiver {
     other_session_frames: usize,
 }
 
+impl Default for Receiver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Receiver {
+    /// Collects request frames (`NS1:`).
     pub fn new() -> Self {
-        Self::default()
+        Self::with_prefix(FRAME_PREFIX)
+    }
+
+    /// Collects the frames starting with `prefix`: [`RESPONSE_FRAME_PREFIX`] for the phone's
+    /// multi-code answer, whose complete message [`Response::from_bytes`] reads.
+    pub fn with_prefix(prefix: &str) -> Self {
+        Receiver {
+            prefix: prefix.to_string(),
+            session: None,
+            known: Vec::new(),
+            known_count: 0,
+            mixed: Vec::new(),
+            finished: false,
+            progress: None,
+            other_session_id: None,
+            other_session_frames: 0,
+        }
+    }
+
+    /// What the frames this receiver collects start with.
+    pub fn prefix(&self) -> &str {
+        &self.prefix
     }
 
     pub fn receive(&mut self, text: &str) -> Outcome {
-        let Some(frame) = Frame::parse(text) else {
+        let Some(frame) = Frame::parse(text, &self.prefix) else {
             return Outcome::NotAFrame;
         };
         match &self.session {
@@ -661,8 +730,9 @@ impl Receiver {
         self.session.as_ref().map(|session| session.id)
     }
 
+    /// Forgets the transfer in progress; the prefix stays.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self::with_prefix(&self.prefix);
     }
 
     fn start(&mut self, frame: &Frame) {
@@ -820,26 +890,47 @@ pub struct Request {
     pub kind: Kind,
     /// The five hardened levels as sent (index | 0x8000_0000).
     pub path: [u32; PATH_LEVELS],
+    /// Which of the phrase's two trees the path is in: ed25519, or ML-DSA-65 (NEP-649, the same
+    /// paths). A transaction or delegate action must name a key of this type at the path, or the
+    /// phone refuses it (`B00D`); a wallet holding a single key answers only its own type.
+    pub key_type: KeyType,
     /// `borsh(Transaction)`, `borsh(Payload)` or `borsh(DelegateAction)`; empty for a public key.
     pub payload: Vec<u8>,
 }
 
 impl Request {
     /// `path` is `44'/397'/0'/0'/1'` or `m/44'/397'/0'/0'/1'`: exactly five hardened levels under
-    /// `44'/397'`.
+    /// `44'/397'`. The request is for the ed25519 tree; [`Request::with_key_type`] picks the
+    /// other.
     pub fn new(kind: Kind, path: &str, payload: Vec<u8>) -> Result<Self, Error> {
         let path = parse_path(path).ok_or_else(|| Error::BadPath(path.to_string()))?;
         Ok(Request {
             kind,
             path,
+            key_type: KeyType::Ed25519,
             payload,
         })
+    }
+
+    /// The same request for the key of `key_type` at the path. For a transaction or a delegate
+    /// action, the type of the key it names.
+    #[must_use]
+    pub fn with_key_type(self, key_type: KeyType) -> Self {
+        Request { key_type, ..self }
+    }
+
+    /// The instruction byte: the kind, with bit `0x40` for the ML-DSA-65 tree.
+    fn instruction(&self) -> u8 {
+        match self.key_type {
+            KeyType::Ed25519 => self.kind as u8,
+            KeyType::MlDsa65 => self.kind as u8 | ML_DSA_65_FLAG,
+        }
     }
 
     /// The plain message: instruction, path, payload.
     pub fn message(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(1 + 4 * PATH_LEVELS + self.payload.len());
-        bytes.push(self.kind as u8);
+        bytes.push(self.instruction());
         for &level in &self.path {
             push_u32(&mut bytes, level);
         }
@@ -850,7 +941,8 @@ impl Request {
     /// The message to send: the payload compressed (instruction | 0x80, its length as u32, then
     /// raw DEFLATE) when it is at least 64 bytes and that saves space (contract code shrinks
     /// about three times; a transfer doesn't), else the plain message. A public key request is
-    /// never compressed. The signature still covers the plain payload.
+    /// never compressed. The signature still covers the plain payload. The key type's bit stays
+    /// as it is (`C2`: a compressed transaction for the ML-DSA-65 tree).
     pub fn message_for_transfer(&self) -> Vec<u8> {
         if self.kind == Kind::PublicKey
             || self.payload.len() < COMPRESS_FROM
@@ -863,7 +955,7 @@ impl Request {
             return self.message();
         }
         let mut bytes = Vec::with_capacity(1 + 4 * PATH_LEVELS + 4 + deflated.len());
-        bytes.push(self.kind as u8 | COMPRESSED_FLAG);
+        bytes.push(self.instruction() | COMPRESSED_FLAG);
         for &level in &self.path {
             push_u32(&mut bytes, level);
         }
@@ -880,7 +972,12 @@ impl Request {
             return None;
         }
         let compressed = message[0] & COMPRESSED_FLAG != 0;
-        let kind = Kind::from_byte(message[0] & !COMPRESSED_FLAG)?;
+        let key_type = if message[0] & ML_DSA_65_FLAG != 0 {
+            KeyType::MlDsa65
+        } else {
+            KeyType::Ed25519
+        };
+        let kind = Kind::from_byte(message[0] & !(COMPRESSED_FLAG | ML_DSA_65_FLAG))?;
         let mut path = [0u32; PATH_LEVELS];
         for (i, level) in path.iter_mut().enumerate() {
             *level = read_u32(message, 1 + 4 * i);
@@ -907,6 +1004,7 @@ impl Request {
         Some(Request {
             kind,
             path,
+            key_type,
             payload,
         })
     }
@@ -960,13 +1058,102 @@ fn is_account_path(path: &[u32; PATH_LEVELS]) -> bool {
         && path[1] == 397 | HARDENED
 }
 
-/// The phone's answer, one QR code (and typed text) in Crockford base32.
+/// The key types a NEAR Signer wallet can hold. A request says which it wants
+/// ([`Request::key_type`]); an answer says which by the length of its result: 32 or 64 bytes for
+/// ed25519, 1952 or 3309 for ML-DSA-65.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyType {
+    /// The classic key, what a Ledger holds at the same path.
+    Ed25519,
+    /// Post-quantum (FIPS 204, NEP-645), derived from the recovery phrase as NEP-649 says: the
+    /// same paths as ed25519, in a tree of its own.
+    MlDsa65,
+}
+
+impl KeyType {
+    /// The tag in front of the key and the signature in borsh: 0 for ed25519, 2 for ML-DSA-65.
+    pub const fn tag(self) -> u8 {
+        match self {
+            KeyType::Ed25519 => 0,
+            KeyType::MlDsa65 => 2,
+        }
+    }
+
+    /// None for a tag of another key type (1, secp256k1).
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(KeyType::Ed25519),
+            2 => Some(KeyType::MlDsa65),
+            _ => None,
+        }
+    }
+
+    /// The prefix of the key's text form: `ed25519` or `ml-dsa-65`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            KeyType::Ed25519 => "ed25519",
+            KeyType::MlDsa65 => "ml-dsa-65",
+        }
+    }
+
+    /// The type [`KeyType::name`] names: `ed25519` or `ml-dsa-65`, in any case.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [KeyType::Ed25519, KeyType::MlDsa65]
+            .into_iter()
+            .find(|key_type| key_type.name().eq_ignore_ascii_case(name.trim()))
+    }
+
+    pub const fn public_key_length(self) -> usize {
+        match self {
+            KeyType::Ed25519 => ED25519_PUBLIC_KEY_LENGTH,
+            KeyType::MlDsa65 => ML_DSA_65_PUBLIC_KEY_LENGTH,
+        }
+    }
+
+    pub const fn signature_length(self) -> usize {
+        match self {
+            KeyType::Ed25519 => ED25519_SIGNATURE_LENGTH,
+            KeyType::MlDsa65 => ML_DSA_65_SIGNATURE_LENGTH,
+        }
+    }
+
+    /// The type of a public key of `length` bytes, if any has it.
+    pub const fn from_public_key_length(length: usize) -> Option<Self> {
+        match length {
+            ED25519_PUBLIC_KEY_LENGTH => Some(KeyType::Ed25519),
+            ML_DSA_65_PUBLIC_KEY_LENGTH => Some(KeyType::MlDsa65),
+            _ => None,
+        }
+    }
+
+    /// The type of a signature of `length` bytes, if any has it.
+    pub const fn from_signature_length(length: usize) -> Option<Self> {
+        match length {
+            ED25519_SIGNATURE_LENGTH => Some(KeyType::Ed25519),
+            ML_DSA_65_SIGNATURE_LENGTH => Some(KeyType::MlDsa65),
+            _ => None,
+        }
+    }
+}
+
+/// What a successful answer holds, told by its length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResultKind {
+    PublicKey(KeyType),
+    Signature(KeyType),
+}
+
+/// The phone's answer: one QR code (and typed text) in Crockford base32, or, when it is too long
+/// for one code (every ML-DSA-65 answer), a loop of [`RESPONSE_FRAME_PREFIX`] frames carrying
+/// [`Response::bytes`], which a [`Receiver::with_prefix`] collects and [`Response::from_bytes`]
+/// reads. The typed text stays valid at any length.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Response {
     pub session_id: u32,
     /// `0x9000` for success; the Bluetooth status words otherwise.
     pub status: u16,
-    /// A 64-byte signature or a 32-byte public key; empty on an error.
+    /// A signature (64 bytes ed25519, 3309 ML-DSA-65) or a public key (32 bytes ed25519, 1952
+    /// ML-DSA-65); empty on an error. [`Response::result_kind`] tells them apart.
     pub result: Vec<u8>,
 }
 
@@ -974,22 +1161,28 @@ impl Response {
     /// Reads typed or scanned text: forgiving about case, spaces and look-alike letters, strict
     /// about the checksum.
     pub fn parse(text: &str) -> Option<Self> {
-        let bytes = base32::decode(text.trim())?;
+        Self::from_bytes(&base32::decode(text.trim())?)
+    }
+
+    /// Reads the raw bytes (what the base32 text encodes, and what a multi-code answer's frames
+    /// carry): type `02`, session id, status, result, CRC-32.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 11 || bytes[0] != RESPONSE_TYPE {
             return None;
         }
         let body = bytes.len() - 4;
-        if crc32(&bytes[..body]) != read_u32(&bytes, body) {
+        if crc32(&bytes[..body]) != read_u32(bytes, body) {
             return None;
         }
         Some(Response {
-            session_id: read_u32(&bytes, 1),
+            session_id: read_u32(bytes, 1),
             status: u16::from(bytes[5]) << 8 | u16::from(bytes[6]),
             result: bytes[7..body].to_vec(),
         })
     }
 
-    pub fn text(&self) -> String {
+    /// The raw bytes, checksum included.
+    pub fn bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(11 + self.result.len());
         bytes.push(RESPONSE_TYPE);
         push_u32(&mut bytes, self.session_id);
@@ -997,7 +1190,23 @@ impl Response {
         bytes.extend_from_slice(&self.result);
         let crc = crc32(&bytes);
         push_u32(&mut bytes, crc);
-        base32::encode(&bytes)
+        bytes
+    }
+
+    pub fn text(&self) -> String {
+        base32::encode(&self.bytes())
+    }
+
+    /// The frames of a multi-code answer, as the phone shows them: [`RESPONSE_FRAME_PREFIX`],
+    /// the request's session id, [`RESPONSE_FRAGMENT_SIZE`] bytes each. For tests and other
+    /// senders; a computer collects them with `Receiver::with_prefix(RESPONSE_FRAME_PREFIX)`.
+    pub fn sender(&self) -> Result<Sender, Error> {
+        Sender::with_prefix(
+            self.bytes(),
+            self.session_id,
+            RESPONSE_FRAGMENT_SIZE,
+            RESPONSE_FRAME_PREFIX,
+        )
     }
 
     /// The text in groups of five, for reading out or typing.
@@ -1014,14 +1223,53 @@ impl Response {
         status_message(self.status)
     }
 
-    /// The signature, when the status is `9000` and the result is one.
+    /// What the result is, by its length, when the status is `9000`; None for an error or a
+    /// length no key or signature has.
+    pub fn result_kind(&self) -> Option<ResultKind> {
+        if self.status != 0x9000 {
+            return None;
+        }
+        KeyType::from_public_key_length(self.result.len())
+            .map(ResultKind::PublicKey)
+            .or_else(|| {
+                KeyType::from_signature_length(self.result.len()).map(ResultKind::Signature)
+            })
+    }
+
+    /// The type of the key the result belongs to, when the status is `9000` and the result is a
+    /// public key or a signature.
+    pub fn key_type(&self) -> Option<KeyType> {
+        match self.result_kind()? {
+            ResultKind::PublicKey(key_type) | ResultKind::Signature(key_type) => Some(key_type),
+        }
+    }
+
+    /// The public key of either type (32 or 1952 bytes), when the status is `9000` and the
+    /// result is one.
+    pub fn public_key_bytes(&self) -> Option<&[u8]> {
+        match self.result_kind()? {
+            ResultKind::PublicKey(_) => Some(&self.result),
+            ResultKind::Signature(_) => None,
+        }
+    }
+
+    /// The signature of either type (64 or 3309 bytes), when the status is `9000` and the
+    /// result is one.
+    pub fn signature_bytes(&self) -> Option<&[u8]> {
+        match self.result_kind()? {
+            ResultKind::Signature(_) => Some(&self.result),
+            ResultKind::PublicKey(_) => None,
+        }
+    }
+
+    /// The ed25519 signature, when the status is `9000` and the result is one.
     pub fn signature(&self) -> Option<[u8; 64]> {
         (self.status == 0x9000)
             .then(|| self.result.as_slice().try_into().ok())
             .flatten()
     }
 
-    /// The public key, when the status is `9000` and the result is one.
+    /// The ed25519 public key, when the status is `9000` and the result is one.
     pub fn public_key(&self) -> Option<[u8; 32]> {
         (self.status == 0x9000)
             .then(|| self.result.as_slice().try_into().ok())
@@ -1038,6 +1286,123 @@ pub fn verify(public_key: &[u8; 32], digest: &[u8; 32], signature: &[u8; 64]) ->
                 .is_ok()
         })
         .unwrap_or(false)
+}
+
+/// Whether `signature` is `public_key`'s ML-DSA-65 signature of `digest`: pure ML-DSA (FIPS
+/// 204) with an empty context, which is how NEAR signs the 32-byte transaction hash.
+pub fn verify_ml_dsa_65(
+    public_key: &[u8; ML_DSA_65_PUBLIC_KEY_LENGTH],
+    digest: &[u8; 32],
+    signature: &[u8; ML_DSA_65_SIGNATURE_LENGTH],
+) -> bool {
+    let Ok(encoded) =
+        ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa65>::try_from(public_key.as_slice())
+    else {
+        return false;
+    };
+    let key = ml_dsa::VerifyingKey::<ml_dsa::MlDsa65>::decode(&encoded);
+    // A malformed signature (a hint that doesn't decode, a vector out of range) fails here.
+    let Ok(signature) = ml_dsa::Signature::<ml_dsa::MlDsa65>::try_from(signature.as_slice()) else {
+        return false;
+    };
+    key.verify_with_context(digest, &[], &signature)
+}
+
+/// Verification by length: ed25519 for a 32-byte key and a 64-byte signature, ML-DSA-65 for
+/// 1952 and 3309 bytes; false when the lengths don't belong to one key type.
+pub fn verify_signature(public_key: &[u8], digest: &[u8; 32], signature: &[u8]) -> bool {
+    match (
+        KeyType::from_public_key_length(public_key.len()),
+        KeyType::from_signature_length(signature.len()),
+    ) {
+        (Some(KeyType::Ed25519), Some(KeyType::Ed25519)) => verify(
+            &public_key.try_into().expect("32 bytes"),
+            digest,
+            &signature.try_into().expect("64 bytes"),
+        ),
+        (Some(KeyType::MlDsa65), Some(KeyType::MlDsa65)) => verify_ml_dsa_65(
+            public_key.try_into().expect("1952 bytes"),
+            digest,
+            signature.try_into().expect("3309 bytes"),
+        ),
+        _ => false,
+    }
+}
+
+/// SHA3-256 (FIPS 202): what NEAR hashes ML-DSA-65 keys and universal account state inits
+/// with. Not Keccak-256.
+pub fn sha3_256(bytes: &[u8]) -> [u8; 32] {
+    use sha3::Digest;
+    sha3::Sha3_256::digest(bytes).into()
+}
+
+/// The handle the chain stores for an ML-DSA-65 key (`ml-dsa-65-hash:` in access key lists,
+/// tag 3 in a state init): SHA3-256 of [`ML_DSA_65_HANDLE_DOMAIN`] and the raw key.
+pub fn ml_dsa_65_handle(public_key: &[u8; ML_DSA_65_PUBLIC_KEY_LENGTH]) -> [u8; 32] {
+    let mut bytes = Vec::with_capacity(ML_DSA_65_HANDLE_DOMAIN.len() + public_key.len());
+    bytes.extend_from_slice(ML_DSA_65_HANDLE_DOMAIN);
+    bytes.extend_from_slice(public_key);
+    sha3_256(&bytes)
+}
+
+/// The borsh `UniversalStateInit::V1` with no code, no data and one access key, an ML-DSA-65
+/// handle (NEP-655): 43 bytes, `00 00 00000000 01000000 03` and the handle. What a NEAR Signer
+/// ML-DSA-65 key's account is derived from, and what its bootstrap transaction carries.
+pub fn key_only_state_init(handle: &[u8; 32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(43);
+    bytes.push(0); // V1
+    bytes.push(0); // code: None
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // data: empty
+    bytes.extend_from_slice(&1u32.to_le_bytes()); // access keys: one
+    bytes.push(3); // PublicKeyHandle::MlDsa65
+    bytes.extend_from_slice(handle);
+    bytes
+}
+
+/// The universal account id of a state init: `0u` and the Crockford base32 (lowercase, 52
+/// symbols, no checksum) of its SHA3-256. 54 characters.
+pub fn universal_account_id(state_init: &[u8]) -> String {
+    format!(
+        "0u{}",
+        base32::encode(&sha3_256(state_init)).to_ascii_lowercase()
+    )
+}
+
+/// Whether `text` has the shape of a universal account id: `0u`, then 52 lowercase Crockford
+/// symbols of which the last holds a single bit (`0` or `g`). Not whether the account exists.
+pub fn is_universal_account_id(text: &str) -> bool {
+    let Some(body) = text.strip_prefix("0u") else {
+        return false;
+    };
+    body.len() == 52
+        && body
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'h' | b'j' | b'k' | b'm' | b'n' | b'p'..=b't' | b'v'..=b'z'))
+        && matches!(body.as_bytes()[51], b'0' | b'g')
+}
+
+/// The key's text form by its length: `ed25519:` or `ml-dsa-65:` and the base58 of the bytes.
+/// None for a length no key has.
+pub fn public_key_text(public_key: &[u8]) -> Option<String> {
+    let key_type = KeyType::from_public_key_length(public_key.len())?;
+    Some(format!(
+        "{}:{}",
+        key_type.name(),
+        base58::encode(public_key)
+    ))
+}
+
+/// The account a key controls by itself: the implicit account (the key in hex) for an ed25519
+/// key, the universal account of a key-only state init for an ML-DSA-65 key. None for a length
+/// no key has.
+pub fn account_id(public_key: &[u8]) -> Option<String> {
+    match KeyType::from_public_key_length(public_key.len())? {
+        KeyType::Ed25519 => Some(public_key.iter().map(|b| format!("{b:02x}")).collect()),
+        KeyType::MlDsa65 => {
+            let handle = ml_dsa_65_handle(public_key.try_into().expect("1952 bytes"));
+            Some(universal_account_id(&key_only_state_init(&handle)))
+        }
+    }
 }
 
 /// Showing the codes in a terminal and reading the answer.
@@ -1728,7 +2093,7 @@ mod tests {
         assert_eq!(sender.fragment_count(), 2);
         assert_eq!(sender.frame(0), "NS1:W50KB0YM0000KS0/N0W42E.G000E20: CI2");
         assert_eq!(sender.frame(1), "NS1:W50KB0YM0000KS0/N0W42E.G00078000000");
-        let frame = Frame::parse(&sender.frame(0)).unwrap();
+        let frame = Frame::parse(&sender.frame(0), FRAME_PREFIX).unwrap();
         assert_eq!(
             (
                 frame.session_id,
@@ -1741,12 +2106,16 @@ mod tests {
         );
         assert_eq!(frame.data, b"hell");
         assert!(
-            Frame::parse("NS1:W50KB0YM0000KS0/N0W42E.G000E20: CI").is_none(),
+            Frame::parse("NS1:W50KB0YM0000KS0/N0W42E.G000E20: CI", FRAME_PREFIX).is_none(),
             "a byte missing"
         );
-        assert!(Frame::parse("ns1:W50KB0YM0000KS0/N0W42E.G000E20: CI2").is_none());
-        assert!(Frame::parse("https://example.com").is_none());
-        assert!(Frame::parse("").is_none());
+        assert!(Frame::parse("ns1:W50KB0YM0000KS0/N0W42E.G000E20: CI2", FRAME_PREFIX).is_none());
+        assert!(
+            Frame::parse("NSR1:W50KB0YM0000KS0/N0W42E.G000E20: CI2", FRAME_PREFIX).is_none(),
+            "an answer frame is not a request frame"
+        );
+        assert!(Frame::parse("https://example.com", FRAME_PREFIX).is_none());
+        assert!(Frame::parse("", FRAME_PREFIX).is_none());
 
         // A short message is one fragment of its own length.
         let short = Sender::new(vec![1, 2, 3], 9, 500).unwrap();
@@ -1876,18 +2245,18 @@ mod tests {
         for sequence in 0..4 {
             receiver.receive(&sender.frame(sequence));
         }
-        let mut last = Frame::parse(&sender.frame(4)).unwrap();
+        let mut last = Frame::parse(&sender.frame(4), FRAME_PREFIX).unwrap();
         last.data[0] ^= 1;
         assert!(
-            matches!(receiver.receive(&last.text()), Outcome::Invalid(reason) if reason.contains("checksum"))
+            matches!(receiver.receive(&last.text(FRAME_PREFIX)), Outcome::Invalid(reason) if reason.contains("checksum"))
         );
         assert!(receiver.progress().is_none(), "the receiver started over");
         // A frame of the same session with another length.
         receiver.receive(&sender.frame(0));
-        let mut other = Frame::parse(&sender.frame(1)).unwrap();
+        let mut other = Frame::parse(&sender.frame(1), FRAME_PREFIX).unwrap();
         other.length = 49;
         assert!(
-            matches!(receiver.receive(&other.text()), Outcome::Invalid(reason) if reason.contains("disagree"))
+            matches!(receiver.receive(&other.text(FRAME_PREFIX)), Outcome::Invalid(reason) if reason.contains("disagree"))
         );
     }
 
@@ -2041,6 +2410,142 @@ mod tests {
     }
 
     #[test]
+    fn requests_name_the_key_type_with_bit_0x40() {
+        let path = "m/44'/397'/0'/0'/1'";
+        // The ed25519 tree: the instruction alone, the frames JavaScript sends.
+        let key = Request::new(Kind::PublicKey, path, vec![]).unwrap();
+        assert_eq!(key.key_type, KeyType::Ed25519);
+        assert_eq!(
+            hex(&key.message()),
+            "048000002c8000018d800000008000000080000001"
+        );
+        let shared = Sender::new(key.message_for_transfer(), 0x0102_0304, 220).unwrap();
+        assert_eq!(
+            shared.frame(0),
+            "NS1:W50KB0YM0000LT2XT2PLK%TP00040088G:0088G$8088G00088G00088G100"
+        );
+        // The ML-DSA-65 tree at the same path: 44 for the public key.
+        let pq_key = key.clone().with_key_type(KeyType::MlDsa65);
+        assert_eq!(
+            hex(&pq_key.message()),
+            "448000002c8000018d800000008000000080000001"
+        );
+        assert_eq!(pq_key.message_for_transfer(), pq_key.message());
+        assert_eq!(
+            Sender::new(pq_key.message(), 0x0102_0304, 220)
+                .unwrap()
+                .frame(0),
+            "NS1:W50KB0YM0000LT2:Y2388/E7000N1088G:0088G$8088G00088G00088G100"
+        );
+        assert_eq!(Request::parse(&pq_key.message()).unwrap(), pq_key);
+        assert_eq!(Request::parse(&key.message()).unwrap(), key);
+        assert_ne!(pq_key, key);
+
+        // Signing requests: 42, 47 and 48 plain; C2 for a compressed transaction.
+        for (kind, byte) in [
+            (Kind::Transaction, 0x42),
+            (Kind::Nep413, 0x47),
+            (Kind::Nep366, 0x48),
+        ] {
+            let request = Request::new(kind, path, vec![1, 2, 3])
+                .unwrap()
+                .with_key_type(KeyType::MlDsa65);
+            assert_eq!(request.message()[0], byte);
+            assert_eq!(request.message_for_transfer()[0], byte);
+            assert_eq!(Request::parse(&request.message()).unwrap(), request);
+            assert_eq!(
+                request.digest(),
+                Request::new(kind, path, vec![1, 2, 3]).unwrap().digest(),
+                "the key type is not part of what is signed"
+            );
+        }
+        let code: Vec<u8> = (0..20_000u32).map(|i| (i % 37) as u8).collect();
+        let deploy = Request::new(Kind::Transaction, path, code.clone())
+            .unwrap()
+            .with_key_type(KeyType::MlDsa65);
+        let sent = deploy.message_for_transfer();
+        assert_eq!(sent[0], 0xC2);
+        assert!(sent.len() < code.len() / 4);
+        let parsed = Request::parse(&sent).unwrap();
+        assert_eq!(parsed, deploy);
+        assert_eq!(parsed.key_type, KeyType::MlDsa65);
+        assert_eq!(parsed.payload, code);
+        let classic = Request::new(Kind::Transaction, path, code).unwrap();
+        assert_eq!(classic.message_for_transfer()[0], 0x82);
+        assert_eq!(&classic.message_for_transfer()[1..], &sent[1..]);
+
+        // A compressed public key request stays invalid with the bit; other bits stay unknown.
+        let mut compressed_key = pq_key.message();
+        compressed_key[0] = 0xC4;
+        compressed_key.extend_from_slice(&[0, 0, 0, 1, 0x4b, 0x04, 0x00]);
+        assert!(Request::parse(&compressed_key).is_none());
+        for byte in [0x14, 0x24, 0x64, 0x46] {
+            let mut other = pq_key.message();
+            other[0] = byte;
+            assert!(Request::parse(&other).is_none(), "instruction {byte:02x}");
+        }
+
+        assert_eq!(KeyType::from_name("ml-dsa-65"), Some(KeyType::MlDsa65));
+        assert_eq!(KeyType::from_name("ML-DSA-65"), Some(KeyType::MlDsa65));
+        assert_eq!(KeyType::from_name("ed25519"), Some(KeyType::Ed25519));
+        assert_eq!(KeyType::from_name("secp256k1"), None);
+        assert_eq!(KeyType::from_name("mldsa"), None);
+    }
+
+    fn from_hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// FIPS 204 `ML-DSA.KeyGen_internal` of a 32-byte seed, as the phone runs it on a node secret.
+    fn ml_dsa_65_public_key(seed: &[u8]) -> [u8; ML_DSA_65_PUBLIC_KEY_LENGTH] {
+        use ml_dsa::Keypair;
+        let seed = ml_dsa::Seed::try_from(seed).expect("32 bytes");
+        ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed)
+            .verifying_key()
+            .encode()
+            .as_slice()
+            .try_into()
+            .expect("1952 bytes")
+    }
+
+    #[test]
+    fn nep_645_secret_key_and_nep_649_vectors() {
+        use sha2::Digest;
+        // NEP-645 1.0.1: the secret key string is the seed in base58, and the key it generates
+        // has this handle. The seed is also NEP-649's vector 1 (m/44'/397'/0').
+        let seed = from_hex("e82fe9d0fd2a6af0798736fc2ed44907faf66d4a7a543499e7f1c04f18a7d3c4");
+        assert_eq!(
+            format!("ml-dsa-65:{}", base58::encode(&seed)),
+            "ml-dsa-65:GdMxikMuRimoKStcDp78N8GXVK54z2HxgNhwKP6F3nMR"
+        );
+        let key = ml_dsa_65_public_key(&seed);
+        assert_eq!(
+            hex(&sha2::Sha256::digest(key)),
+            "377c1d992fb7b6f7975f9d1ad81c41ea80c27587ea8714b51e62057923937391"
+        );
+        assert_eq!(
+            format!("ml-dsa-65-hash:{}", base58::encode(&ml_dsa_65_handle(&key))),
+            "ml-dsa-65-hash:9vwLPu52AWDLcuTv6NJrTudA6yAfUYQjScU5123i2pkr"
+        );
+        // NEP-649 vector 2: the node secret at m/44'/397'/0'/0'/1' of its phrase.
+        let key = ml_dsa_65_public_key(&from_hex(
+            "908dd1a9a4bf8147e0ca25e95ac532827347a5f70eb7f7a3fc802c31448d6917",
+        ));
+        assert_eq!(
+            hex(&sha2::Sha256::digest(key)),
+            "c7d61d1b999a9a2b61b15df195189c922f4fcc8cc0aabea962de604c712a64df"
+        );
+        assert_eq!(
+            hex(&ml_dsa_65_handle(&key)),
+            "962ab10ffcfb67574145293f771369c0ae33643cf74d2c7887dc58002c26bb17"
+        );
+        assert!(is_universal_account_id(&account_id(&key).unwrap()));
+    }
+
+    #[test]
     fn digests() {
         let tx = base64::decode("DQAAAGFsaWNlLnRlc3RuZXQAxXHjPi42wsco1hfqd6iOIyDIaX6si0Y638ASi5aCXL8HAAAAAAAAAAsAAABib2IudGVzdG5ldDlKvrNecHYJ3o9ztj1DvRo3b/5nk1yqaJN90pvATmc8AQAAAAMAAIBxZDO2KaM9AQAAAAAA").unwrap();
         let request = Request::new(Kind::Transaction, "44'/397'/0'/0'/1'", tx.clone()).unwrap();
@@ -2120,6 +2625,259 @@ mod tests {
         };
         assert_eq!(key.public_key(), Some([1; 32]));
         assert_eq!(key.signature(), None);
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn sha3_256_is_fips_202() {
+        assert_eq!(
+            hex(&sha3_256(b"")),
+            "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+        );
+        assert_eq!(
+            hex(&sha3_256(b"abc")),
+            "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        );
+    }
+
+    #[test]
+    fn universal_account_ids_match_nearcore() {
+        // Key-only V1 with one ML-DSA-65 handle of 32 × 0x11.
+        let state_init = key_only_state_init(&[0x11; 32]);
+        assert_eq!(state_init.len(), 43);
+        assert_eq!(
+            hex(&state_init),
+            format!("0000000000000100000003{}", "11".repeat(32))
+        );
+        assert_eq!(
+            universal_account_id(&state_init),
+            "0ux8te7g99f9kqzdtp9h4qnwt9aczpgayymmtbdc50w199rcw3at1g"
+        );
+        // V1 with code = CodeHash(32 × 0x22), data {"key": "value"}, no keys.
+        let mut with_code = vec![0, 1, 0];
+        with_code.extend([0x22; 32]);
+        with_code.extend(1u32.to_le_bytes());
+        with_code.extend(3u32.to_le_bytes());
+        with_code.extend(b"key");
+        with_code.extend(5u32.to_le_bytes());
+        with_code.extend(b"value");
+        with_code.extend(0u32.to_le_bytes());
+        assert_eq!(
+            universal_account_id(&with_code),
+            "0uzvdgbyea2rd8ywx0kw3cg4vc0ez1x5fc2gyks4fdz9ae0xxvzan0"
+        );
+        assert!(is_universal_account_id(
+            "0ux8te7g99f9kqzdtp9h4qnwt9aczpgayymmtbdc50w199rcw3at1g"
+        ));
+        assert!(is_universal_account_id(
+            "0u4bfkw2qvgfzbf7zzkxykcppqymn0p2hbayjee3ygzrbhmmtyejx0"
+        ));
+        assert!(
+            !is_universal_account_id("0ux8te7g99f9kqzdtp9h4qnwt9aczpgayymmtbdc50w199rcw3at1"),
+            "53 characters"
+        );
+        assert!(
+            !is_universal_account_id("0ux8te7g99f9kqzdtp9h4qnwt9aczpgayymmtbdc50w199rcw3at1h"),
+            "the last symbol holds one bit"
+        );
+        assert!(
+            !is_universal_account_id("0uX8TE7G99F9KQZDTP9H4QNWT9ACZPGAYYMMTBDC50W199RCW3AT1G"),
+            "lowercase only"
+        );
+        assert!(
+            !is_universal_account_id("0ux8te7g99f9kqzdtp9h4qnwt9aczpgayymmtbdc50w199rcw3ati0"),
+            "no i, l, o or u"
+        );
+        assert!(!is_universal_account_id("alice.near"));
+        assert!(
+            !is_universal_account_id(&"0".repeat(64)),
+            "an implicit account"
+        );
+    }
+
+    /// A field of tests/ml-dsa-65-vector.json, made with near-api-js 7.3.1 (see its comment).
+    fn vector(name: &str) -> String {
+        let text = include_str!("../tests/ml-dsa-65-vector.json");
+        let key = format!("\"{name}\": \"");
+        let start = text.find(&key).expect("a field of the vector") + key.len();
+        let end = text[start..].find('"').expect("the field's closing quote");
+        text[start..start + end].to_string()
+    }
+
+    #[test]
+    fn ml_dsa_65_key_signature_and_account_from_near_api_js() {
+        let key_text = vector("publicKey");
+        let key: [u8; ML_DSA_65_PUBLIC_KEY_LENGTH] =
+            base58::decode(key_text.strip_prefix("ml-dsa-65:").unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let tx = base64::decode(&vector("transaction")).unwrap();
+        let signature: [u8; ML_DSA_65_SIGNATURE_LENGTH] = base64::decode(&vector("signature"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let request = Request::new(Kind::Transaction, "44'/397'/0'/0'/1'", tx.clone()).unwrap();
+        let digest = request.digest().unwrap();
+        assert_eq!(base58::encode(&digest), vector("digest"));
+        assert!(verify_ml_dsa_65(&key, &digest, &signature));
+        let mut wrong = signature;
+        wrong[100] ^= 1;
+        assert!(!verify_ml_dsa_65(&key, &digest, &wrong));
+        let mut other_digest = digest;
+        other_digest[0] ^= 1;
+        assert!(!verify_ml_dsa_65(&key, &other_digest, &signature));
+        assert!(verify_signature(&key, &digest, &signature));
+        assert!(
+            !verify_signature(&key[..32], &digest, &signature),
+            "lengths of two key types"
+        );
+        assert!(!verify_signature(&key, &digest, &signature[..64]));
+        assert!(!verify_signature(&key[..100], &digest, &signature));
+
+        assert_eq!(public_key_text(&key).unwrap(), key_text);
+        assert_eq!(
+            format!("ml-dsa-65-hash:{}", base58::encode(&ml_dsa_65_handle(&key))),
+            vector("handle")
+        );
+        assert_eq!(account_id(&key).unwrap(), vector("accountId"));
+        assert!(is_universal_account_id(&account_id(&key).unwrap()));
+        // borsh(SignedTransaction): the transaction, tag 2, the signature.
+        let mut signed = tx.clone();
+        signed.push(KeyType::MlDsa65.tag());
+        signed.extend_from_slice(&signature);
+        assert_eq!(base64::encode(&signed), vector("signedTransaction"));
+
+        // ed25519 keys control implicit accounts.
+        let ed25519 = base58::decode("EHk3HArKPRpX7564aTMD7VJdbQRoWA9JvJaEvbta2iSz").unwrap();
+        assert_eq!(
+            public_key_text(&ed25519).unwrap(),
+            "ed25519:EHk3HArKPRpX7564aTMD7VJdbQRoWA9JvJaEvbta2iSz"
+        );
+        assert_eq!(account_id(&ed25519).unwrap(), hex(&ed25519));
+        assert_eq!(public_key_text(&[0; 33]), None);
+        assert_eq!(account_id(&[0; 31]), None);
+    }
+
+    #[test]
+    fn responses_are_typed_by_length() {
+        let response = |result: Vec<u8>| Response {
+            session_id: 1,
+            status: 0x9000,
+            result,
+        };
+        let key = response(vec![1; 32]);
+        assert_eq!(
+            key.result_kind(),
+            Some(ResultKind::PublicKey(KeyType::Ed25519))
+        );
+        assert_eq!(key.key_type(), Some(KeyType::Ed25519));
+        assert_eq!(key.public_key_bytes(), Some(&[1u8; 32][..]));
+        assert_eq!(key.signature_bytes(), None);
+        let pq_key = response(vec![2; ML_DSA_65_PUBLIC_KEY_LENGTH]);
+        assert_eq!(
+            pq_key.result_kind(),
+            Some(ResultKind::PublicKey(KeyType::MlDsa65))
+        );
+        assert_eq!(pq_key.public_key_bytes().map(<[u8]>::len), Some(1952));
+        assert_eq!(pq_key.public_key(), None, "not an ed25519 key");
+        assert_eq!(pq_key.signature(), None);
+        let signature = response(vec![3; 64]);
+        assert_eq!(
+            signature.result_kind(),
+            Some(ResultKind::Signature(KeyType::Ed25519))
+        );
+        assert_eq!(signature.signature_bytes().map(<[u8]>::len), Some(64));
+        assert_eq!(signature.public_key_bytes(), None);
+        let pq_signature = response(vec![4; ML_DSA_65_SIGNATURE_LENGTH]);
+        assert_eq!(
+            pq_signature.result_kind(),
+            Some(ResultKind::Signature(KeyType::MlDsa65))
+        );
+        assert_eq!(pq_signature.key_type(), Some(KeyType::MlDsa65));
+        assert_eq!(pq_signature.signature_bytes().map(<[u8]>::len), Some(3309));
+        assert_eq!(pq_signature.signature(), None);
+        assert_eq!(response(vec![5; 33]).result_kind(), None);
+        assert_eq!(response(vec![]).result_kind(), None);
+        let refused = Response {
+            session_id: 1,
+            status: 0x6985,
+            result: vec![6; 64],
+        };
+        assert_eq!(refused.result_kind(), None);
+        assert_eq!(refused.signature_bytes(), None);
+        // The typed text stays valid at any length: about 5300 characters for an ML-DSA-65
+        // signature.
+        let text = pq_signature.text();
+        assert_eq!(text.len(), (3320 * 8usize).div_ceil(5));
+        assert_eq!(Response::parse(&text).unwrap(), pq_signature);
+        assert_eq!(
+            Response::from_bytes(&pq_signature.bytes()).unwrap(),
+            pq_signature
+        );
+        assert_eq!(KeyType::from_tag(0), Some(KeyType::Ed25519));
+        assert_eq!(KeyType::from_tag(2), Some(KeyType::MlDsa65));
+        assert_eq!(KeyType::from_tag(1), None, "secp256k1");
+        assert_eq!(KeyType::MlDsa65.tag(), 2);
+        assert_eq!(KeyType::MlDsa65.name(), "ml-dsa-65");
+        assert_eq!(KeyType::Ed25519.name(), "ed25519");
+        assert_eq!(KeyType::MlDsa65.public_key_length(), 1952);
+        assert_eq!(KeyType::MlDsa65.signature_length(), 3309);
+        assert_eq!(KeyType::Ed25519.signature_length(), 64);
+    }
+
+    #[test]
+    fn multi_code_answers_use_the_response_prefix() {
+        let response = Response {
+            session_id: 0x0bad_cafe,
+            status: 0x9000,
+            result: message(ML_DSA_65_SIGNATURE_LENGTH),
+        };
+        let sender = response.sender().unwrap();
+        assert_eq!(sender.prefix(), "NSR1:");
+        assert_eq!(sender.fragment_size(), 600);
+        assert_eq!(sender.message_len(), 3320);
+        assert_eq!(sender.fragment_count(), 6);
+        assert!(sender.frame(0).starts_with("NSR1:"));
+        let mut requests = Receiver::new();
+        assert_eq!(requests.prefix(), "NS1:");
+        assert_eq!(
+            requests.receive(&sender.frame(0)),
+            Outcome::NotAFrame,
+            "a request receiver ignores answer frames"
+        );
+        let mut answers = Receiver::with_prefix(RESPONSE_FRAME_PREFIX);
+        assert_eq!(answers.prefix(), "NSR1:");
+        let request_sender = Sender::new(b"hello".to_vec(), 0x0bad_cafe, 4).unwrap();
+        assert_eq!(
+            answers.receive(&request_sender.frame(0)),
+            Outcome::NotAFrame,
+            "and the other way round"
+        );
+        let (bytes, _) = transfer(&sender, &mut answers, 3, |s| s % 4 != 1);
+        assert_eq!(Response::from_bytes(&bytes).unwrap(), response);
+        answers.reset();
+        assert_eq!(answers.prefix(), "NSR1:", "reset keeps the prefix");
+        // Shared vectors: the same frames as a request's, under the other prefix.
+        assert_eq!(
+            Sender::with_prefix(b"hello".to_vec(), 0x0102_0304, 4, RESPONSE_FRAME_PREFIX)
+                .unwrap()
+                .frame(0),
+            "NSR1:W50KB0YM0000KS0/N0W42E.G000E20: CI2"
+        );
+        let short = Response {
+            session_id: 0x0102_0304,
+            status: 0x9000,
+            result: vec![7; 64],
+        };
+        assert_eq!(short.sender().unwrap().fragment_count(), 1);
+        assert_eq!(
+            short.sender().unwrap().frame(0),
+            "NSR1:W50KB0YM0000UL9GM9EDD9+N000200X507H099I:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0:*0DHRV5I"
+        );
     }
 
     #[test]

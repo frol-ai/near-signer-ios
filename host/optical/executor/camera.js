@@ -5,11 +5,14 @@
 // a window on a URL its manifest lists under `permissions.allowsOpen`, and it relays every message
 // that window posts to its opener into the executor's iframe (after checking the message's origin
 // against that URL). So the executor opens this page, served next to it, and the page does the
-// reading: it posts each NEAR Signer answer code it sees to the opener, shows the executor's
-// verdict, and closes once the executor is done with the request.
+// reading: it posts each NEAR Signer answer it sees to the opener, shows the executor's verdict,
+// and closes once the executor is done with the request. An answer longer than one code (an
+// ML-DSA-65 key or signature) comes as a loop of `NSR1:` frames: the page assembles it, counting
+// the frames in the status line, and posts the whole answer's text once, so the executor sees the
+// same text a single code holds.
 //
 // Messages, both as plain objects:
-//   page → executor   { method: "near-signer-qr:code", text }
+//   page → executor   { method: "near-signer-qr:code", text }   the answer's text (Crockford base32)
 //   executor → page   { method: "near-signer-qr:result", done, message }   done: close this window
 //
 // On the screen: a viewfinder with the live picture (mirrored for a camera facing the user), the
@@ -142,14 +145,24 @@ async function startCamera(index = -1) {
 
     // Every answer once: the executor says whether it was the one; the same code again would only
     // repeat the verdict. A code that is no answer is turned down once too, not on every frame it
-    // stays in view.
+    // stays in view. The reader assembles a loop of answer frames; each frame counts as progress.
+    const reader = new ResponseReceiver();
     const sent = new Set();
     let lastStranger = null;
+    let lastProgress = "";
     stopScan = scanVideo(
         video,
         (texts, codes) => {
             if (finished) return;
-            const hit = codes.find((code) => parseResponse(code.text));
+            let hit = null;
+            let outcome = null;
+            for (const code of codes) {
+                const result = reader.receive(code.text);
+                if (result.kind === "ignored") continue;
+                hit = code;
+                outcome = result;
+                if (result.kind === "complete") break;
+            }
             if (!hit) {
                 outline(codes[0]?.corners, "#ff6b6b");
                 if (codes[0]?.text !== lastStranger) turnDown("That QR code isn't a NEAR Signer answer.");
@@ -157,11 +170,22 @@ async function startCamera(index = -1) {
                 return;
             }
             lastStranger = null;
+            if (outcome.kind === "invalid") {
+                outline(hit.corners, "#ff6b6b");
+                turnDown("The answer didn't read correctly. Keep the phone up; it starts over.");
+                return;
+            }
             outline(hit.corners, "#00d4aa");
-            if (sent.has(hit.text)) return;
-            sent.add(hit.text);
+            if (outcome.kind === "progress") {
+                const progress = `Reading the answer: ${outcome.known} of ${outcome.total}`;
+                if (progress !== lastProgress) say(progress);
+                lastProgress = progress;
+                return;
+            }
+            if (sent.has(outcome.text)) return;
+            sent.add(outcome.text);
             say("Checking…");
-            window.opener.postMessage({ method: "near-signer-qr:code", text: hit.text }, "*");
+            window.opener.postMessage({ method: "near-signer-qr:code", text: outcome.text }, "*");
         },
         120,
     );

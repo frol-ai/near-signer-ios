@@ -459,13 +459,29 @@ final class AppModel {
 
     var activeWallet: Wallet? { wallets.activeWallet }
 
-    /// Adds a wallet from a recovery phrase or private key and makes it active.
+    /// Adds a wallet from a recovery phrase (`phraseWords` long; 24 words also get a quantum-safe
+    /// account) or a private key, and makes it active.
     @discardableResult
-    func addWallet(_ material: KeyMaterial, name: String = "") -> Bool {
+    func addWallet(_ material: KeyMaterial, name: String = "", phraseWords: Int? = nil) -> Bool {
         let isFirst = !hasKey
         do {
-            try vault.addWallet(material, name: name)
+            try vault.addWallet(material, name: name, phraseWords: phraseWords)
             // The user is in the app (onboarding has no lock): don't lock them out of it.
+            isUnlocked = true
+            if isFirst { showConnectIntro = true }
+            return true
+        } catch {
+            report(error)
+            return false
+        }
+    }
+
+    /// Makes a Secure Enclave key wallet (an ML-DSA-65 key the enclave holds) and makes it active.
+    @discardableResult
+    func addQuantumSafeWallet(name: String = "") -> Bool {
+        let isFirst = !hasKey
+        do {
+            try vault.addQuantumSafeWallet(name: name)
             isUnlocked = true
             if isFirst { showConnectIntro = true }
             return true

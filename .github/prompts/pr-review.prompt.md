@@ -49,7 +49,7 @@ PRIORITY CHECKS (report only if found):
 
 ### 6. Host tools (`host/`)
 
-- `near-signer-host` (Python) uses the standard library only (`bleak` for Bluetooth); it verifies returned signatures, including NEP-366, before trusting them.
+- `near-signer-host` (Python) uses the standard library only (`bleak` for Bluetooth); it verifies returned ed25519 signatures, including NEP-366, before trusting them (ML-DSA-65 ones are reported `verified: false`; the standard library has no ML-DSA).
 - The near-connect compat harness pins the upstream executor commit; changes to it must still exercise real upstream code.
 
 ### 7. CI gates (do not run them)

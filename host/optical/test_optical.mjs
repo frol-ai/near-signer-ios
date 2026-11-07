@@ -4,7 +4,10 @@ import { test } from "node:test";
 import zlib from "node:zlib";
 import {
     COMPRESSED_FLAG,
+    ML_DSA_65_FLAG,
+    RESPONSE_PREFIX,
     Receiver,
+    ResponseReceiver,
     Sender,
     base32Decode,
     base32Encode,
@@ -13,26 +16,42 @@ import {
     crc32,
     encodeRequest,
     encodeResponse,
+    encodeResponseBytes,
     fountainIndexes,
     grouped,
     inflateRequest,
     parseFrame,
     parseRequest,
     parseResponse,
+    parseResponseBytes,
     pathBytes,
+    responseText,
 } from "./optical.mjs";
 import {
+    accountIdForPublicKey,
     actionBytes,
     base58Encode,
     base64ToBytes,
     buildDelegateAction,
     buildTransaction,
+    concat,
+    delegatePublicKey,
+    isUniversalAccountId,
+    keyOnlyStateInit,
+    mlDsa65Handle,
     nep413Payload,
+    publicKeyBytes,
+    publicKeyHandleBytes,
+    publicKeyString,
+    transactionPublicKey,
+    universalAccountId,
     withSignature,
 } from "./borsh.mjs";
+import { sha3_256 } from "./sha3.mjs";
 import { qrMatrix, renderTerminal } from "./qr.mjs";
 
 const utf8 = (text) => new TextEncoder().encode(text);
+const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 
 function randomBytes(count, seed = 7) {
     const out = new Uint8Array(count);
@@ -171,6 +190,292 @@ test("borsh builders reproduce near-api-js bytes", () => {
     assert.equal(withSignature(delegate, new Uint8Array(64)).length, delegate.length + 65);
 });
 
+test("sha3_256 is FIPS 202, not Keccak-256", () => {
+    assert.equal(hex(sha3_256(new Uint8Array(0))), "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a");
+    assert.equal(hex(sha3_256(utf8("abc"))), "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532");
+    assert.equal(
+        hex(sha3_256(new Uint8Array(200).fill(0xa3))),
+        "79f38adec5c20307a98ef76e8324afbfd46cfd81b22e3973c65fa1bd9de31787",
+    );
+    // Around the 136-byte rate (python3: hashlib.sha3_256(bytes([0x5a] * n)).hexdigest()).
+    assert.equal(
+        hex(sha3_256(new Uint8Array(135).fill(0x5a))),
+        "12fa8b3d366f54305d82b8eff1dae1df85046ee32ec82d6f6e290f8e9cae2f90",
+    );
+    assert.equal(
+        hex(sha3_256(new Uint8Array(136).fill(0x5a))),
+        "89e699b3685be673ff90f26e215dd8140b5364e1f931f27c6000dc184ee0533c",
+    );
+    assert.equal(
+        hex(sha3_256(new Uint8Array(137).fill(0x5a))),
+        "50bf5cd6f1906058d863c6d02a7b7dd7bed531bdca5dab2b55b135d295cb72a1",
+    );
+    // 300 bytes, three blocks (python3: hashlib.sha3_256(bytes(i % 251 for i in range(300)))).
+    assert.equal(
+        hex(sha3_256(Uint8Array.from({ length: 300 }, (_, i) => i % 251))),
+        "4be64d77dff18f218eeb40368f86ed78e6d4f2381c71675ab5ada46aa4fee621",
+    );
+    assert.throws(() => sha3_256("abc"), TypeError);
+});
+
+/// A stand-in ML-DSA-65 key: 1952 bytes with a pattern (python3: bytes((i * 7 + 3) % 256 for i in range(1952))).
+const ML_DSA_KEY = Uint8Array.from({ length: 1952 }, (_, i) => (i * 7 + 3) % 256);
+const ML_DSA_KEY_TEXT = `ml-dsa-65:${base58Encode(ML_DSA_KEY)}`;
+
+test("ML-DSA-65 keys: tags, handles, state inits and universal account ids", () => {
+    const bytes = publicKeyBytes(ML_DSA_KEY_TEXT);
+    assert.equal(bytes.length, 1953);
+    assert.equal(bytes[0], 2);
+    assert.deepEqual(bytes.subarray(1), ML_DSA_KEY);
+    assert.equal(publicKeyString(ML_DSA_KEY), ML_DSA_KEY_TEXT);
+    assert.equal(publicKeyString(new Uint8Array(32)).slice(0, 8), "ed25519:");
+    assert.equal(publicKeyString(new Uint8Array(64)).slice(0, 10), "secp256k1:");
+    assert.throws(() => publicKeyString(new Uint8Array(33)), /32, 64 or 1952/);
+    assert.throws(() => publicKeyBytes(`ml-dsa-65:${base58Encode(new Uint8Array(32))}`), /bad public key/);
+    assert.throws(() => publicKeyBytes(`ed25519:${base58Encode(ML_DSA_KEY)}`), /bad public key/);
+
+    // The handle: SHA3-256 of the domain string and the key (python3: hashlib.sha3_256(b"near:ml-dsa-65-pubkey-hash:v1" + key)).
+    assert.equal(hex(mlDsa65Handle(ML_DSA_KEY)), "c6732fc88b0b17abbea8397bd872d6272a24166b3309e279f266cecd03903334");
+    assert.throws(() => mlDsa65Handle(new Uint8Array(32)), /1952/);
+    const handle = publicKeyHandleBytes(ML_DSA_KEY_TEXT);
+    assert.equal(handle.length, 33);
+    assert.equal(handle[0], 3, "a handle's tag for ML-DSA-65 is 3, never the key's 2");
+    assert.deepEqual(handle.subarray(1), mlDsa65Handle(ML_DSA_KEY));
+    const ed = `ed25519:${base58Encode(new Uint8Array(32).fill(7))}`;
+    assert.deepEqual(publicKeyHandleBytes(ed), concat(Uint8Array.of(0), new Uint8Array(32).fill(7)));
+
+    // nearcore's vectors: a key-only V1 state init with a handle of 32 × 0x11.
+    const stateInit = keyOnlyStateInit(concat(Uint8Array.of(3), new Uint8Array(32).fill(0x11)));
+    assert.equal(stateInit.length, 43);
+    assert.equal(hex(stateInit.subarray(0, 11)), "0000000000000100000003");
+    assert.equal(universalAccountId(stateInit), "0ux8te7g99f9kqzdtp9h4qnwt9aczpgayymmtbdc50w199rcw3at1g");
+    // V1 with code = CodeHash(32 × 0x22), data {"key": "value"}, no keys.
+    const withCode = concat(
+        Uint8Array.of(0, 1, 0),
+        new Uint8Array(32).fill(0x22),
+        Uint8Array.of(1, 0, 0, 0, 3, 0, 0, 0),
+        utf8("key"),
+        Uint8Array.of(5, 0, 0, 0),
+        utf8("value"),
+        Uint8Array.of(0, 0, 0, 0),
+    );
+    assert.equal(universalAccountId(withCode), "0uzvdgbyea2rd8ywx0kw3cg4vc0ez1x5fc2gyks4fdz9ae0xxvzan0");
+    assert.ok(isUniversalAccountId("0ux8te7g99f9kqzdtp9h4qnwt9aczpgayymmtbdc50w199rcw3at1g"));
+    assert.ok(isUniversalAccountId("0u4bfkw2qvgfzbf7zzkxykcppqymn0p2hbayjee3ygzrbhmmtyejx0"));
+    assert.ok(
+        !isUniversalAccountId("0ux8te7g99f9kqzdtp9h4qnwt9aczpgayymmtbdc50w199rcw3at1a"),
+        "the last symbol is 0 or g",
+    );
+    assert.ok(!isUniversalAccountId("0UX8TE7G99F9KQZDTP9H4QNWT9ACZPGAYYMMTBDC50W199RCW3AT1G"), "lower case only");
+    assert.ok(!isUniversalAccountId("0ux8te7g99f9kqzdtp9h4qnwt9aczpgayymmtbdc50w199rcw3at1"), "54 characters");
+    assert.ok(!isUniversalAccountId("alice.near"));
+    assert.ok(!isUniversalAccountId(hex(new Uint8Array(32))));
+
+    // The account of a key on its own.
+    assert.equal(accountIdForPublicKey(ed), "07".repeat(32));
+    const own = accountIdForPublicKey(ML_DSA_KEY_TEXT);
+    assert.ok(isUniversalAccountId(own), own);
+    assert.equal(own, universalAccountId(keyOnlyStateInit(handle)));
+    assert.throws(() => accountIdForPublicKey(`secp256k1:${base58Encode(new Uint8Array(64))}`));
+
+    // The bootstrap action, tag 15: the state init as bytes, then the deposit.
+    const action = actionBytes({ type: "UniversalStateInit", params: { stateInit, deposit: 0n } });
+    assert.equal(action.length, 1 + 4 + 43 + 16);
+    assert.equal(action[0], 15);
+    assert.deepEqual(Array.from(action.subarray(1, 5)), [43, 0, 0, 0]);
+    assert.deepEqual(action.subarray(5, 48), stateInit);
+    assert.ok(action.subarray(48).every((b) => b === 0));
+    assert.throws(() => actionBytes({ type: "UniversalStateInit", params: {} }), /stateInit/);
+});
+
+test("ML-DSA-65 keys in transactions, delegate actions and signatures", () => {
+    const blockHash = randomBytes(32, 3);
+    const transaction = buildTransaction({
+        signerId: "0ux8te7g99f9kqzdtp9h4qnwt9aczpgayymmtbdc50w199rcw3at1g",
+        publicKey: ML_DSA_KEY_TEXT,
+        nonce: 1,
+        receiverId: "0ux8te7g99f9kqzdtp9h4qnwt9aczpgayymmtbdc50w199rcw3at1g",
+        blockHash,
+        actions: [{ type: "UniversalStateInit", params: { stateInit: new Uint8Array(43), deposit: 0n } }],
+    });
+    assert.equal(transaction.length, 4 + 54 + 1953 + 8 + 4 + 54 + 32 + 4 + 64);
+    assert.equal(transaction[58], 2);
+    assert.deepEqual(transactionPublicKey(transaction), ML_DSA_KEY);
+    const ed = `ed25519:${base58Encode(randomBytes(32, 5))}`;
+    assert.deepEqual(
+        transactionPublicKey(
+            buildTransaction({
+                ...{ signerId: "a", publicKey: ed, nonce: 1, receiverId: "b", blockHash, actions: [] },
+            }),
+        ),
+        randomBytes(32, 5),
+    );
+    assert.equal(transactionPublicKey(new Uint8Array(3)), null);
+
+    // The signature's tag follows its length.
+    const signature = randomBytes(3309, 9);
+    const signed = withSignature(transaction, signature);
+    assert.equal(signed.length, transaction.length + 1 + 3309);
+    assert.equal(signed[transaction.length], 2);
+    assert.deepEqual(signed.subarray(transaction.length + 1), signature);
+    assert.equal(withSignature(transaction, new Uint8Array(64))[transaction.length], 0);
+    assert.throws(() => withSignature(transaction, new Uint8Array(65)), /64 .* or 3309/);
+    assert.throws(() => withSignature(transaction, new Uint8Array(100)), /64 .* or 3309/);
+
+    // A delegate action's key comes last; its actions are walked to find it.
+    const actions = [
+        { type: "Transfer", params: { deposit: "1" } },
+        { type: "FunctionCall", params: { methodName: "m", args: { a: 1 }, gas: 1n, deposit: 2n } },
+        {
+            type: "AddKey",
+            params: {
+                publicKey: ed,
+                accessKey: { permission: { receiverId: "app.near", methodNames: ["a", "bc"], allowance: "25" } },
+            },
+        },
+        { type: "AddKey", params: { publicKey: ML_DSA_KEY_TEXT, accessKey: { permission: "FullAccess" } } },
+        { type: "DeleteKey", params: { publicKey: ed } },
+        { type: "Stake", params: { stake: "1", publicKey: ed } },
+        { type: "DeployContract", params: { code: randomBytes(10) } },
+        { type: "CreateAccount" },
+        { type: "DeleteAccount", params: { beneficiaryId: "x" } },
+        { type: "UniversalStateInit", params: { stateInit: new Uint8Array(43), deposit: 0n } },
+    ];
+    for (const publicKey of [ML_DSA_KEY_TEXT, ed]) {
+        const delegate = buildDelegateAction({
+            senderId: "alice.near",
+            receiverId: "bob.near",
+            actions,
+            nonce: 1,
+            maxBlockHeight: 100,
+            publicKey,
+        });
+        assert.deepEqual(delegatePublicKey(delegate), publicKeyBytes(publicKey).subarray(1));
+    }
+    // An action the walker does not know (tag 9, DeployGlobalContract): the tail decides.
+    const unknown = concat(
+        Uint8Array.of(1, 0, 0, 0, 97, 1, 0, 0, 0, 98, 1, 0, 0, 0, 9),
+        new Uint8Array(16),
+        publicKeyBytes(ML_DSA_KEY_TEXT),
+    );
+    assert.deepEqual(delegatePublicKey(unknown), ML_DSA_KEY);
+    assert.equal(delegatePublicKey(new Uint8Array(10)), null);
+    assert.equal(
+        delegatePublicKey(concat(new Uint8Array(28), Uint8Array.of(1), new Uint8Array(64))).length,
+        64,
+        "secp256k1, walked",
+    );
+});
+
+test("an answer longer than one code travels as NSR1: frames", () => {
+    const signature = randomBytes(3309, 11);
+    const bytes = encodeResponseBytes({ sessionId: 0xfeedface, status: 0x9000, result: signature });
+    assert.equal(bytes.length, 3320);
+    assert.deepEqual(parseResponseBytes(bytes), { sessionId: 0xfeedface, status: 0x9000, result: signature });
+    assert.deepEqual(parseResponse(responseText(bytes)), parseResponseBytes(bytes));
+    assert.equal(responseText(bytes), encodeResponse({ sessionId: 0xfeedface, status: 0x9000, result: signature }));
+    assert.equal(parseResponseBytes(bytes.subarray(0, 100)), null);
+    const sender = new Sender(bytes, { sessionId: 0x0badcafe, fragmentSize: 600, prefix: RESPONSE_PREFIX });
+    assert.equal(sender.fragmentCount, 6);
+    assert.ok(sender.frame(0).startsWith("NSR1:"));
+    assert.equal(parseFrame(sender.frame(0)), null, "a request receiver does not read answer frames");
+    assert.equal(new Receiver().receive(sender.frame(0)).kind, "notAFrame");
+    assert.equal(parseFrame(sender.frame(0), RESPONSE_PREFIX).sessionId, 0x0badcafe);
+
+    // Frames in a camera's order: a shuffle with a gap, fed with strays in between.
+    const order = [4, 1, 7, 3, 0, 9, 2, 5, 8, 6, 11, 10, 13, 12];
+    const reader = new ResponseReceiver();
+    assert.deepEqual(reader.receive("NS1:BB8"), { kind: "ignored", known: 0, total: 0 });
+    assert.deepEqual(reader.receive("not a code"), { kind: "ignored", known: 0, total: 0 });
+    let outcome;
+    for (const s of order) {
+        if (s === 7) continue;
+        outcome = reader.receive(sender.frame(s));
+        assert.notEqual(outcome.kind, "invalid");
+        if (outcome.kind === "complete") break;
+        assert.equal(outcome.kind, "progress");
+        assert.equal(outcome.total, 6);
+        assert.ok(outcome.known >= 1 && outcome.known < 6);
+    }
+    assert.equal(outcome.kind, "complete");
+    assert.deepEqual(outcome.response, { sessionId: 0xfeedface, status: 0x9000, result: signature });
+    assert.equal(outcome.text, responseText(bytes));
+    assert.deepEqual(parseResponse(outcome.text), outcome.response);
+    assert.equal(reader.receive(sender.frame(0)).kind, "complete", "stays complete");
+    assert.equal(reader.receive(sender.frame(0)).known, 6);
+
+    // A single code is complete on its own, and its text is the code's own.
+    const one = encodeResponse({ sessionId: 1, status: 0x9000, result: randomBytes(64) });
+    const direct = new ResponseReceiver().receive(grouped(one).toLowerCase());
+    assert.equal(direct.kind, "complete");
+    assert.equal(direct.text, grouped(one).toLowerCase());
+    assert.deepEqual(direct.response, parseResponse(one));
+    assert.deepEqual(new ResponseReceiver().receive(one.slice(0, -2) + "00"), { kind: "ignored", known: 0, total: 0 });
+
+    // A loop whose bytes are no answer (a request message framed as one) is invalid, and the
+    // reader starts over.
+    const wrong = new Sender(encodeRequest({ kind: "publicKey", path: "m/44'/397'/0'/0'/1'" }), {
+        sessionId: 3,
+        fragmentSize: 10,
+        prefix: RESPONSE_PREFIX,
+    });
+    const strict = new ResponseReceiver();
+    let last;
+    for (let s = 0; s < wrong.fragmentCount; s++) last = strict.receive(wrong.frame(s));
+    assert.equal(last.kind, "invalid");
+    assert.equal(last.reason, "notAResponse");
+    assert.equal(strict.receive(sender.frame(0)).kind, "progress");
+});
+
+test("the key type is the instruction's bit 0x40, the path the same for both", () => {
+    const path = "m/44'/397'/0'/0'/1'";
+    assert.equal(ML_DSA_65_FLAG, 0x40);
+    // An ML-DSA-65 public key request: 04 with the flag, the same 20 bytes of path.
+    const key = encodeRequest({ kind: "publicKey", path, keyType: "ml-dsa-65" });
+    assert.equal(key[0], 0x44);
+    assert.equal(key.length, 21);
+    assert.deepEqual(key.subarray(1), pathBytes(path));
+    assert.deepEqual(parseRequest(key), { kind: "publicKey", path, keyType: "ml-dsa-65", payload: new Uint8Array(0) });
+    // ed25519 is the default, and spelled out it is the same bytes: no flag.
+    assert.equal(encodeRequest({ kind: "publicKey", path })[0], 0x04);
+    assert.deepEqual(
+        encodeRequest({ kind: "publicKey", path, keyType: "ed25519" }),
+        encodeRequest({ kind: "publicKey", path }),
+    );
+    assert.equal(parseRequest(encodeRequest({ kind: "nep413", path, payload: utf8("m") })).keyType, "ed25519");
+    // Every kind takes the flag.
+    for (const [kind, ins] of [
+        ["transaction", 0x42],
+        ["nep413", 0x47],
+        ["nep366", 0x48],
+    ]) {
+        const message = encodeRequest({ kind, path, payload: utf8("payload"), keyType: "ml-dsa-65" });
+        assert.equal(message[0], ins, kind);
+        assert.deepEqual(parseRequest(message), { kind, path, keyType: "ml-dsa-65", payload: utf8("payload") });
+    }
+    // With compression: C2 is a compressed ML-DSA-65 transaction, and it inflates with its type.
+    const payload = new Uint8Array(5000).fill(0x61);
+    const deflated = new Uint8Array(zlib.deflateRawSync(payload));
+    const compressed = encodeRequest({ kind: "transaction", path, payload, deflated, keyType: "ml-dsa-65" });
+    assert.equal(compressed[0], 0xc2);
+    const parsed = parseRequest(compressed);
+    assert.equal(parsed.keyType, "ml-dsa-65");
+    assert.equal(parsed.compressed, true);
+    const inflate = (bytes, expected) => new Uint8Array(zlib.inflateRawSync(bytes, { maxOutputLength: expected }));
+    assert.deepEqual(inflateRequest(parsed, inflate), { kind: "transaction", path, keyType: "ml-dsa-65", payload });
+    // The flag on a public key is fine, compression on one is not; an unknown key type is refused.
+    const compressedKey = Uint8Array.from(key);
+    compressedKey[0] |= COMPRESSED_FLAG;
+    assert.equal(compressedKey[0], 0xc4);
+    assert.equal(parseRequest(compressedKey), null);
+    assert.throws(() => encodeRequest({ kind: "publicKey", path, keyType: "secp256k1" }), /unknown key type/);
+    assert.throws(() => encodeRequest({ kind: "publicKey", path, keyType: "ML-DSA-65" }), /unknown key type/);
+    // Bits other than the two flags still make an unknown instruction.
+    const unknown = Uint8Array.from(key);
+    unknown[0] = 0x24;
+    assert.equal(parseRequest(unknown), null);
+});
+
 test("frames round-trip through parseFrame", () => {
     const sender = new Sender(utf8("hello"), { sessionId: 0x01020304, fragmentSize: 4 });
     assert.equal(sender.fragmentCount, 2);
@@ -267,7 +572,12 @@ test("requests and responses round-trip", () => {
         Array.from(request.subarray(1, 21)),
         [0x80, 0, 0, 44, 0x80, 0, 1, 141, 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0x80, 0, 0, 1],
     );
-    assert.deepEqual(parseRequest(request), { kind: "transaction", path: "m/44'/397'/0'/0'/1'", payload: utf8("tx") });
+    assert.deepEqual(parseRequest(request), {
+        kind: "transaction",
+        path: "m/44'/397'/0'/0'/1'",
+        keyType: "ed25519",
+        payload: utf8("tx"),
+    });
     assert.deepEqual(pathBytes([44, 397, 0, 0, 1]), request.subarray(1, 21));
     assert.deepEqual(pathBytes("44'/397'/0'/0'/1'"), request.subarray(1, 21));
     assert.throws(() => pathBytes("m/44'/397'/0'"));
@@ -303,12 +613,17 @@ test("compressed payloads: flag, length, inflate, and never for a public key", (
     const parsed = parseRequest(message);
     assert.equal(parsed.compressed, true);
     assert.equal(parsed.inflatedLength, 20000);
-    assert.deepEqual(inflateRequest(parsed, inflate), { kind: "transaction", path, payload });
+    assert.deepEqual(inflateRequest(parsed, inflate), { kind: "transaction", path, keyType: "ed25519", payload });
     // Plain when compression doesn't pay, or for a public key.
     const plain = encodeRequest({ kind: "transaction", path, payload, deflated: new Uint8Array(payload.length + 1) });
     assert.equal(plain[0], 0x02);
     assert.equal(plain.length, 21 + payload.length);
-    assert.deepEqual(inflateRequest(parseRequest(plain), inflate), { kind: "transaction", path, payload });
+    assert.deepEqual(inflateRequest(parseRequest(plain), inflate), {
+        kind: "transaction",
+        path,
+        keyType: "ed25519",
+        payload,
+    });
     assert.equal(encodeRequest({ kind: "publicKey", path, deflated: new Uint8Array(0) }).length, 21);
     // A bad length field, a lying length, or a flag on a public key is refused.
     const zeroLength = Uint8Array.from(message);

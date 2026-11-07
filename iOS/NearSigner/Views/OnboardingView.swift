@@ -83,6 +83,12 @@ struct OnboardingView: View {
 
                     NavigationLink("Import a private key", value: Route.importKey)
                         .font(.footnote)
+                    if !SecureKeyVault.supportsQuantumSafeKeys {
+                        Text("Quantum-safe accounts need iOS 26 or newer. Everything else works on this iPhone.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
                 }
                 .disabled(needsPasscode)
                 .padding(.horizontal, 24)
@@ -373,7 +379,7 @@ struct CreateWalletView: View {
     private func create() {
         do {
             // Keep the words if storing failed (for example, no device passcode).
-            if model.addWallet(try KeyMaterial.fromMnemonic(words.joined(separator: " "))) {
+            if model.addWallet(try KeyMaterial.fromMnemonic(words.joined(separator: " ")), phraseWords: words.count) {
                 words = []
                 questions = []
                 answers = [:]
@@ -484,7 +490,7 @@ struct RestoreWalletView: View {
         // Whatever the outcome (a typo, a duplicate wallet), the pasted phrase leaves the pasteboard.
         defer { pasted.clear() }
         do {
-            if model.addWallet(try KeyMaterial.fromMnemonic(phrase)) {
+            if model.addWallet(try KeyMaterial.fromMnemonic(phrase), phraseWords: BIP39.normalize(phrase).count) {
                 phrase = ""
                 onFinished()
             }
@@ -510,7 +516,7 @@ struct ImportKeyView: View {
                     Label("Screen recording or mirroring is on. Stop it to enter the key.", systemImage: "eye.slash")
                         .foregroundStyle(Color.red)
                 } else {
-                    SecureField("ed25519:…", text: $secret)
+                    SecureField(SecureKeyVault.supportsQuantumSafeKeys ? "ed25519:… or ml-dsa-65:…" : "ed25519:…", text: $secret)
                         .font(.body.monospaced())
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
@@ -519,7 +525,9 @@ struct ImportKeyView: View {
             } header: {
                 Text("Private Key")
             } footer: {
-                Text("For advanced users. A key from ~/.near-credentials or near-cli-rs export. An imported key is a wallet with a single account. Keep a copy: erasing the iPhone or turning off its passcode destroys it here, and without a copy the funds are lost forever. Nobody can recover them.")
+                Text(SecureKeyVault.supportsQuantumSafeKeys
+                    ? "For advanced users. A key from ~/.near-credentials or near-cli-rs export (ed25519:…), or the 32-byte seed of a quantum-safe key (ml-dsa-65:…), which then signs in software, not in the Secure Enclave. An imported key is a wallet with a single account. Keep a copy: erasing the iPhone or turning off its passcode destroys it here, and without a copy the funds are lost forever. Nobody can recover them."
+                    : "For advanced users. A key from ~/.near-credentials or near-cli-rs export. An imported key is a wallet with a single account. Keep a copy: erasing the iPhone or turning off its passcode destroys it here, and without a copy the funds are lost forever. Nobody can recover them.")
             }
             Section {
                 Button {

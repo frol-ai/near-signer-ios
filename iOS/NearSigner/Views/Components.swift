@@ -629,6 +629,20 @@ struct QRCodeView: View {
     }
 }
 
+/// A loop of QR codes for a message too long for one: `sender`'s frames, eight a second, for as
+/// long as the view is up (a fountain code: the reader can start anywhere and miss some).
+struct AnimatedCodeView: View {
+    let sender: OpticalSender
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.125)) { context in
+            let tick = Int(context.date.timeIntervalSinceReferenceDate * 8)
+            QRCodeView(value: sender.frame(UInt32(tick % max(1, sender.fragmentCount * 64))).text)
+        }
+        .accessibilityLabel("Animated QR code")
+    }
+}
+
 enum QRCode {
     /// The most a QR code holds in byte mode at error correction level M (version 40).
     static let capacity = 2331

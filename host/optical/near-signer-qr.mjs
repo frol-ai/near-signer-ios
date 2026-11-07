@@ -1,15 +1,23 @@
 #!/usr/bin/env node
 // Signs with NEAR Signer through the phone's camera, from a terminal: the request is shown as a
-// loop of QR codes, the phone answers with one QR code whose text is typed back here. See
-// README.md "Camera transfer". No npm dependencies.
+// loop of QR codes, the phone answers with one QR code whose text is typed or pasted back here
+// (an ML-DSA-65 key or signature is longer than one code: the phone shows a loop, and the text to
+// paste is the same; frame texts of that loop are taken line by line too). See README.md "Camera
+// transfer". No npm dependencies.
 //
-//   near-signer-qr.mjs pubkey [--path m/44'/397'/0'/0'/1']
-//   near-signer-qr.mjs sign-tx --tx BASE64 | --tx-file FILE [--path …] [--public-key ed25519:…]
+//   near-signer-qr.mjs pubkey [--path m/44'/397'/0'/0'/1'] [--key-type ml-dsa-65]
+//   near-signer-qr.mjs sign-tx --tx BASE64 | --tx-file FILE [--path …] [--key-type …] [--public-key ed25519:…|ml-dsa-65:…]
 //                       (--payload-file and --delegate-file likewise: a deployment is too long for an argument)
-//   near-signer-qr.mjs sign-message --payload BASE64 [--path …] [--public-key ed25519:…]
-//   near-signer-qr.mjs sign-delegate --delegate BASE64 [--path …] [--public-key ed25519:…]
-//   near-signer-qr.mjs verify --response TEXT --session-id HEX [--tx|--payload|--delegate BASE64] [--public-key …]
+//   near-signer-qr.mjs sign-message --payload BASE64 [--path …] [--key-type …] [--public-key …]
+//   near-signer-qr.mjs sign-delegate --delegate BASE64 [--path …] [--key-type …] [--public-key …]
+//   near-signer-qr.mjs verify --response TEXT --session-id HEX [--tx|--payload|--delegate BASE64] [--key-type …] [--public-key …]
 //   near-signer-qr.mjs receive           reads frame texts from stdin and prints the decoded request
+//
+// --key-type picks which of the phone's keys at the path signs: ed25519 (the default) or
+// ml-dsa-65, the quantum-safe key of the same recovery phrase at the same path (NEP-649). A
+// transaction or delegate action names its signer's key, and its type is the default for sign-tx
+// and sign-delegate (an ml-dsa-65 key asks for the ML-DSA-65 key); --key-type against it is refused,
+// since the phone would refuse the request anyway.
 //
 // Payloads of 64 bytes or more are sent compressed (raw DEFLATE) when that makes them smaller;
 // --no-compress sends them as they are.
@@ -32,21 +40,26 @@ import {
     parseResponse,
     randomSessionId,
     Receiver,
+    ResponseReceiver,
     Sender,
     statusMessage,
 } from "./optical.mjs";
 import {
     NEP366_PREFIX,
     NEP413_PREFIX,
-    base58Decode,
-    base58Encode,
+    accountIdForPublicKey,
     concat,
     delegatePublicKey,
+    isUniversalAccountId,
+    publicKeyBytes,
+    publicKeyString,
     transactionPublicKey,
+    withSignature,
 } from "./borsh.mjs";
 import { qrMatrix, renderTerminal } from "./qr.mjs";
 
 const DEFAULT_PATH = "m/44'/397'/0'/0'/1'";
+const KEY_TYPES = ["ed25519", "ml-dsa-65"];
 
 function usage(message) {
     if (message) console.error(message);
@@ -86,8 +99,9 @@ function verifyEd25519(publicKey, message, signature) {
     return crypto.verify(null, Buffer.from(message), key, Buffer.from(signature));
 }
 
-function publicKeyBytes(text) {
-    return base58Decode(text.startsWith("ed25519:") ? text.slice(8) : text);
+/// The raw key of "ed25519:…" (the prefix optional) or "ml-dsa-65:…".
+function rawPublicKey(text) {
+    return publicKeyBytes(text).subarray(1);
 }
 
 // MARK: - The request
@@ -126,6 +140,7 @@ async function receive() {
                 {
                     kind: request.kind,
                     path: request.path,
+                    keyType: request.keyType,
                     payload: Buffer.from(request.payload).toString("base64"),
                     bytes: request.payload.length,
                     ...(parsed.compressed ? { sentAs: outcome.message.length } : {}),
@@ -148,38 +163,76 @@ function base64Option(options, name) {
     return undefined;
 }
 
+/// The key type of a raw key, "ed25519" or "ml-dsa-65" (by its length); null for any other.
+function keyTypeOf(rawKey) {
+    return rawKey?.length === 32 ? "ed25519" : rawKey?.length === 1952 ? "ml-dsa-65" : null;
+}
+
+/// The tree to ask the phone for: --key-type, or else the type of the key the request names (a
+/// transaction's or delegate action's signer, or a message's --public-key), or else ed25519. A
+/// --key-type that contradicts that key is refused: the phone would answer with a key mismatch.
+function requestKeyType(options, named) {
+    const given = options["key-type"];
+    if (given !== undefined && !KEY_TYPES.includes(given)) {
+        usage(`--key-type takes ${KEY_TYPES.join(" or ")}, not ${given}`);
+    }
+    const payloadType = keyTypeOf(named);
+    if (given && payloadType && given !== payloadType) {
+        usage(`the request's key is ${payloadType}: --key-type ${given} would ask for the phone's other key`);
+    }
+    return given ?? payloadType ?? "ed25519";
+}
+
 /// What to send and how to check the answer, from the command line.
 function buildRequest(command, options) {
     const path = options.path ?? DEFAULT_PATH;
-    const given = options["public-key"] ? publicKeyBytes(options["public-key"]) : null;
+    const given = options["public-key"] ? rawPublicKey(options["public-key"]) : null;
     switch (command) {
         case "pubkey":
-            return { kind: "publicKey", path, payload: new Uint8Array(0), digest: null, publicKey: null };
+            return {
+                kind: "publicKey",
+                path,
+                keyType: requestKeyType(options, null),
+                payload: new Uint8Array(0),
+                digest: null,
+                publicKey: null,
+            };
         case "sign-tx": {
             if (!options.tx) usage("sign-tx needs --tx BASE64");
             const tx = base64Decode(options.tx);
+            const named = transactionPublicKey(tx);
             return {
                 kind: "transaction",
                 path,
+                keyType: requestKeyType(options, named),
                 payload: tx,
                 digest: sha256(tx),
-                publicKey: given ?? transactionPublicKey(tx),
+                publicKey: given ?? named,
             };
         }
         case "sign-message": {
             if (!options.payload) usage("sign-message needs --payload BASE64 (a borsh NEP-413 payload)");
             const payload = base64Decode(options.payload);
-            return { kind: "nep413", path, payload, digest: sha256(concat(NEP413_PREFIX, payload)), publicKey: given };
+            return {
+                kind: "nep413",
+                path,
+                keyType: requestKeyType(options, given),
+                payload,
+                digest: sha256(concat(NEP413_PREFIX, payload)),
+                publicKey: given,
+            };
         }
         case "sign-delegate": {
             if (!options.delegate) usage("sign-delegate needs --delegate BASE64 (a borsh DelegateAction)");
             const delegate = base64Decode(options.delegate);
+            const named = delegatePublicKey(delegate);
             return {
                 kind: "nep366",
                 path,
+                keyType: requestKeyType(options, named),
                 payload: delegate,
                 digest: sha256(concat(NEP366_PREFIX, delegate)),
-                publicKey: given ?? delegatePublicKey(delegate),
+                publicKey: given ?? named,
             };
         }
         default:
@@ -201,26 +254,55 @@ function checkResponse(text, request, sessionId) {
         result.error = result.statusMessage;
         return result;
     }
+    // The result is typed by its length: 32 or 1952 bytes of key, 64 or 3309 bytes of signature,
+    // and the type must be the one asked for.
     if (request.kind === "publicKey") {
-        if (response.result.length !== 32) throw new Error("the response does not hold a 32-byte public key");
-        result.publicKey = `ed25519:${base58Encode(response.result)}`;
-        result.implicitAccountId = Buffer.from(response.result).toString("hex");
+        const keyType = keyTypeOf(response.result);
+        if (!keyType) {
+            throw new Error("the response does not hold a public key (32 bytes ed25519, 1952 ML-DSA-65)");
+        }
+        if (keyType !== request.keyType) {
+            throw new Error(
+                `the response holds an ${keyType} key, not the ${request.keyType} key asked for (--key-type)`,
+            );
+        }
+        result.keyType = keyType;
+        result.publicKey = publicKeyString(response.result);
+        // The account the key stands for on its own: the implicit account of an ed25519 key, the
+        // universal account of an ML-DSA-65 key (created by its first deposit).
+        result.accountId = accountIdForPublicKey(result.publicKey);
+        if (isUniversalAccountId(result.accountId)) result.universalAccountId = result.accountId;
+        else result.implicitAccountId = result.accountId;
         return result;
     }
-    if (response.result.length !== 64) throw new Error("the response does not hold a 64-byte signature");
-    result.signature = Buffer.from(response.result).toString("base64");
-    if (request.kind === "transaction") {
-        // borsh(SignedTransaction): the transaction, then the signature as key type 0 (ed25519).
-        result.signedTransaction = Buffer.from(concat(request.payload, Uint8Array.of(0), response.result)).toString(
-            "base64",
+    if (![64, 3309].includes(response.result.length)) {
+        throw new Error("the response does not hold a signature (64 bytes ed25519, 3309 ML-DSA-65)");
+    }
+    result.keyType = response.result.length === 3309 ? "ml-dsa-65" : "ed25519";
+    if (result.keyType !== request.keyType) {
+        throw new Error(
+            `the response holds an ${result.keyType} signature, not the ${request.keyType} one asked for (--key-type)`,
         );
     }
+    result.signature = Buffer.from(response.result).toString("base64");
+    if (request.kind === "transaction") {
+        // borsh(SignedTransaction): the transaction, then the signature with its key type.
+        result.signedTransaction = Buffer.from(withSignature(request.payload, response.result)).toString("base64");
+    }
     if (request.publicKey) {
-        result.publicKey = `ed25519:${base58Encode(request.publicKey)}`;
-        if (!verifyEd25519(request.publicKey, request.digest, response.result)) {
-            throw new Error("the signature does not verify against the key");
+        result.publicKey = publicKeyString(request.publicKey);
+        if (request.publicKey.length === 32 && response.result.length === 64) {
+            if (!verifyEd25519(request.publicKey, request.digest, response.result)) {
+                throw new Error("the signature does not verify against the key");
+            }
+            result.verified = true;
+        } else if (request.publicKey.length === 1952 && response.result.length === 3309) {
+            // Node's crypto has no ML-DSA-65: the network verifies it.
+            result.verified = false;
+            result.note = "an ML-DSA-65 signature is not verified here; the network verifies it";
+        } else {
+            throw new Error("the signature's type does not match the key's");
         }
-        result.verified = true;
     } else {
         result.verified = false;
     }
@@ -331,6 +413,9 @@ async function animate(request, sender, options) {
     draw();
     const timer = animated ? setInterval(draw, Math.max(20, Math.round(1000 / fps))) : null;
     const input = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: false });
+    // The answer's text, or the frames of a long answer's loop one per line (a scanner that types
+    // what it reads): the reader assembles those.
+    const reader = new ResponseReceiver();
     try {
         for await (const line of input) {
             const text = line.trim();
@@ -338,8 +423,17 @@ async function animate(request, sender, options) {
                 out.write("Code from the phone: ");
                 continue;
             }
+            const outcome = reader.receive(text);
+            if (outcome.kind === "progress") {
+                out.write(`Reading the answer: ${outcome.known} of ${outcome.total} codes.\nCode from the phone: `);
+                continue;
+            }
             try {
-                const result = checkResponse(text, request, sender.sessionId);
+                const result = checkResponse(
+                    outcome.kind === "complete" ? outcome.text : text,
+                    request,
+                    sender.sessionId,
+                );
                 clearInterval(timer);
                 out.write("\x1b[2J\x1b[H");
                 console.log(JSON.stringify(result, null, 2));

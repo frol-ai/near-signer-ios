@@ -1,9 +1,11 @@
-// Reading the phone's answer on the computer. The phone shows one QR code; this reads it from a
-// live camera, or from a photo: a file input with `capture` opens the camera on a phone or tablet,
-// so the photo is taken in place, and needs no camera permission (near-connect's sandbox grants
-// none). Browser only. The browser's BarcodeDetector decodes where it reads QR codes (Chrome,
-// Edge, Android); elsewhere jsQR does (vendor/jsQR.js, loaded as a script before this module), so
-// Safari and Firefox read codes too. Shared by index.html and the near-connect executor.
+// Reading the phone's answer on the computer. The phone shows one QR code, or a loop of them for
+// an answer longer than one holds (optical.mjs's ResponseReceiver assembles what is read here);
+// this reads them from a live camera, or from a photo: a file input with `capture` opens the
+// camera on a phone or tablet, so the photo is taken in place, and needs no camera permission
+// (near-connect's sandbox grants none). Browser only. The browser's BarcodeDetector decodes where
+// it reads QR codes (Chrome, Edge, Android); elsewhere jsQR does (vendor/jsQR.js, loaded as a
+// script before this module), so Safari and Firefox read codes too. Shared by index.html and the
+// near-connect executor.
 
 /// A phone or tablet runs this: a photo taken in place beats a live stream there.
 export function isTouchDevice() {

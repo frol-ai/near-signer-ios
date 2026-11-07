@@ -100,7 +100,13 @@ public enum NearAPDU {
     public static let p1Last: UInt8 = 0x80
     public static let p1GetPublicKeyDisplay: UInt8 = 0x00
     public static let p1GetPublicKeySilent: UInt8 = 0x01
+    /// NEAR Signer only: P1 bit selecting the ML-DSA-65 tree (NEP-649) on get public key, wallet id
+    /// and every chunk of a signing request. Without it the request is ed25519, as on a Ledger.
+    public static let p1MlDsa65: UInt8 = 0x40
     public static let networkMainnet = UInt8(ascii: "W")
+
+    /// The P1 bit for `keyType`'s tree.
+    public static func treeFlag(_ keyType: KeyType) -> UInt8 { keyType == .mlDsa65 ? p1MlDsa65 : 0 }
 
     /// BOLOS dashboard commands sent by near-ledger-rs and the near-connect Ledger executor.
     public static let claDashboard: UInt8 = 0xB0
@@ -133,19 +139,20 @@ public enum NearAPDU {
     }
 
     public static func getPublicKey(path: BIP32Path, display: Bool) -> APDUCommand {
-        APDUCommand(cla: cla, ins: insGetPublicKey, p1: display ? p1GetPublicKeyDisplay : p1GetPublicKeySilent,
+        APDUCommand(cla: cla, ins: insGetPublicKey,
+                    p1: (display ? p1GetPublicKeyDisplay : p1GetPublicKeySilent) | treeFlag(path.keyType),
                     p2: networkMainnet, data: path.serialized)
     }
 
-    /// Splits `path || payload` into chunks with P1 = 0x80 on the last one. Chunks over 255 bytes
-    /// serialize as extended APDUs (fast mode).
+    /// Splits `path || payload` into chunks with P1 = 0x80 on the last one, and the tree bit on all.
+    /// Chunks over 255 bytes serialize as extended APDUs (fast mode).
     public static func signCommands(ins: UInt8, path: BIP32Path, payload: Data, chunkSize: Int = 250) -> [APDUCommand] {
         let all = path.serialized + payload
         var commands: [APDUCommand] = []
         var offset = 0
         while offset < all.count {
             let end = min(offset + chunkSize, all.count)
-            commands.append(APDUCommand(cla: cla, ins: ins, p1: end == all.count ? p1Last : p1More,
+            commands.append(APDUCommand(cla: cla, ins: ins, p1: (end == all.count ? p1Last : p1More) | treeFlag(path.keyType),
                                         p2: networkMainnet, data: Data(all[offset..<end])))
             offset = end
         }

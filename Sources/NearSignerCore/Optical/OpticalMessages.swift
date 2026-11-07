@@ -2,7 +2,8 @@ import Foundation
 
 /// The message carried by the request frames: what the Ledger APDU would carry, with the
 /// instruction in front. The instruction's bit 0x80 marks a payload sent compressed (its length,
-/// then raw DEFLATE), which `init(message:)` inflates: from there the request is the same.
+/// then raw DEFLATE), which `init(message:)` inflates: from there the request is the same. Bit
+/// 0x40 selects the ML-DSA-65 tree, as P1's bit 0x40 does over Bluetooth.
 public struct OpticalRequest: Equatable, Sendable {
     public enum Kind: UInt8, Sendable {
         case transaction = 0x02
@@ -13,6 +14,8 @@ public struct OpticalRequest: Equatable, Sendable {
 
     /// Set on the instruction byte when the payload is compressed.
     public static let compressedFlag: UInt8 = 0x80
+    /// Set on the instruction byte for the ML-DSA-65 tree (NEP-649); clear for ed25519.
+    public static let mlDsa65Flag: UInt8 = 0x40
 
     public var kind: Kind
     public var path: BIP32Path
@@ -31,8 +34,10 @@ public struct OpticalRequest: Equatable, Sendable {
     public init?(message: Data) {
         let bytes = Data(message)
         let headerLength = 1 + NearAPDU.pathLength
-        guard bytes.count >= headerLength, let kind = Kind(rawValue: bytes[0] & ~OpticalRequest.compressedFlag),
-              let path = BIP32Path(serialized: bytes.subdata(in: 1..<headerLength)),
+        guard bytes.count >= headerLength,
+              let kind = Kind(rawValue: bytes[0] & ~(OpticalRequest.compressedFlag | OpticalRequest.mlDsa65Flag)),
+              let path = BIP32Path(serialized: bytes.subdata(in: 1..<headerLength),
+                                   keyType: bytes[0] & OpticalRequest.mlDsa65Flag != 0 ? .mlDsa65 : .ed25519),
               AccountBook.isValidAccountPath(path) else { return nil }
         var payload = bytes.subdata(in: headerLength..<bytes.count)
         if bytes[0] & OpticalRequest.compressedFlag != 0 {
@@ -48,14 +53,19 @@ public struct OpticalRequest: Equatable, Sendable {
         self.payload = payload
     }
 
+    /// The instruction byte: the kind, with the tree's flag.
+    var instruction: UInt8 {
+        kind.rawValue | (path.keyType == .mlDsa65 ? OpticalRequest.mlDsa65Flag : 0)
+    }
+
     public var message: Data {
-        Data([kind.rawValue]) + path.serialized + payload
+        Data([instruction]) + path.serialized + payload
     }
 
     /// The compressed form of the message, from the payload's raw DEFLATE bytes (the core has no
     /// encoder; computers compress, the phone inflates). The payload's own length goes in front.
     public func message(deflatedPayload: Data) -> Data {
-        var bytes = Data([kind.rawValue | OpticalRequest.compressedFlag]) + path.serialized
+        var bytes = Data([instruction | OpticalRequest.compressedFlag]) + path.serialized
         bytes.append(bigEndian: UInt32(payload.count))
         bytes.append(deflatedPayload)
         return bytes
@@ -72,13 +82,21 @@ public struct OpticalRequest: Equatable, Sendable {
     }
 }
 
-/// The phone's answer, one QR code (and typed text) in Crockford base32.
+/// The phone's answer: `02 | session id | status | result | CRC-32`, shown as one QR code and as
+/// typed text in Crockford base32, or, when that is too long for one code (an ML-DSA-65 key or
+/// signature), as a loop of `NSR1:` frames carrying the same bytes.
 public struct OpticalResponse: Equatable, Sendable {
     static let type: UInt8 = 0x02
+    /// The most characters one QR code holds (byte mode, error correction M, version 40): longer
+    /// answers go as frames. The text still works pasted.
+    public static let singleCodeLimit = 2331
+    /// Answer frames hold less than request frames: a phone screen read by a webcam.
+    public static let frameFragmentSize = 600
 
     public var sessionId: UInt32
     public var status: StatusWord
-    /// A 64-byte signature or a 32-byte public key; empty on an error.
+    /// The signature (64 bytes ed25519, 3309 ML-DSA-65) or public key (32 or 1952 bytes); empty
+    /// on an error. The length says which.
     public var result: Data
 
     public init(sessionId: UInt32, status: StatusWord, result: Data) {
@@ -90,7 +108,14 @@ public struct OpticalResponse: Equatable, Sendable {
     /// Reads typed or scanned text: forgiving about case, spaces and look-alike letters, strict
     /// about the checksum.
     public init?(text: String) {
-        guard let bytes = Base32Crockford.decode(text), bytes.count >= 11, bytes[0] == OpticalResponse.type else { return nil }
+        guard let bytes = Base32Crockford.decode(text) else { return nil }
+        self.init(bytes: bytes)
+    }
+
+    /// Reads the bytes a loop of answer frames carried.
+    public init?(bytes: Data) {
+        let bytes = Data(bytes)
+        guard bytes.count >= 11, bytes[0] == OpticalResponse.type else { return nil }
         let body = bytes.prefix(bytes.count - 4)
         let crc = bytes.suffix(4).reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
         guard CRC32.checksum(body) == crc,
@@ -100,7 +125,8 @@ public struct OpticalResponse: Equatable, Sendable {
         result = Data(body.dropFirst(7))
     }
 
-    public var text: String {
+    /// The answer's bytes, checksum included: what the text encodes and the frames carry.
+    public var bytes: Data {
         var bytes = Data(capacity: 11 + result.count)
         bytes.append(OpticalResponse.type)
         bytes.append(bigEndian: sessionId)
@@ -108,7 +134,19 @@ public struct OpticalResponse: Equatable, Sendable {
         bytes.append(UInt8(status.rawValue & 0xFF))
         bytes.append(result)
         bytes.append(bigEndian: CRC32.checksum(bytes))
-        return Base32Crockford.encode(bytes)
+        return bytes
+    }
+
+    public var text: String { Base32Crockford.encode(bytes) }
+
+    /// Whether the text fits one QR code; otherwise the phone shows `frames`.
+    public var fitsOneCode: Bool { text.count <= OpticalResponse.singleCodeLimit }
+
+    /// The answer as a loop of `NSR1:` frames, under the request's session id so the reader can
+    /// tell which request it answers.
+    public func frames() throws -> OpticalSender {
+        try OpticalSender(message: bytes, sessionId: sessionId, fragmentSize: OpticalResponse.frameFragmentSize,
+                          prefix: OpticalFrame.answerPrefix)
     }
 
     /// The text in groups of five, for reading out or typing.

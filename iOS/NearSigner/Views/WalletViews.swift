@@ -1,8 +1,8 @@
 import NearSignerCore
 import SwiftUI
 
-/// Lists the wallets (recovery phrases and imported keys). Tapping one makes it the wallet
-/// computers connect to.
+/// Lists the wallets (recovery phrases, imported keys, Secure Enclave keys). Tapping one makes it
+/// the wallet computers connect to.
 struct WalletsView: View {
     let model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -44,7 +44,7 @@ struct WalletsView: View {
                         }
                     }
                 } footer: {
-                    Text("Computers connect to the selected wallet. Each recovery phrase or private key is a separate wallet.")
+                    Text("Computers connect to the selected wallet. Each recovery phrase, private key or Secure Enclave key is a separate wallet.")
                 }
 
                 Section {
@@ -98,16 +98,29 @@ struct WalletRow: View {
 
     private var subtitle: String {
         let accounts = wallet.accounts.count == 1 ? "1 account" : "\(wallet.accounts.count) accounts"
-        return wallet.kind == .recoveryPhrase ? "Recovery phrase · \(accounts)" : "Private key"
+        switch wallet.kind {
+        case .recoveryPhrase: return "Recovery phrase · \(accounts)"
+        case .privateKey: return wallet.singleKeyType == .mlDsa65 ? "Quantum-safe private key" : "Private key"
+        case .secureEnclave: return "Secure Enclave · no recovery phrase"
+        }
+    }
+
+    private var symbol: String {
+        switch wallet.kind {
+        case .recoveryPhrase: return "list.bullet.rectangle.portrait.fill"
+        case .privateKey: return "key.fill"
+        case .secureEnclave: return "lock.shield.fill"
+        }
     }
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: wallet.kind == .recoveryPhrase ? "list.bullet.rectangle.portrait.fill" : "key.fill")
+            Image(systemName: symbol)
                 .font(.title3)
                 .foregroundStyle(Color.accentColor)
                 .frame(width: 40, height: 40)
                 .background(Color.accentColor.opacity(0.14), in: Circle())
+            // Inside a button's label text centers by default; a wrapped subtitle must stay left.
             VStack(alignment: .leading, spacing: 2) {
                 Text(wallet.name)
                     .font(.body.weight(.semibold))
@@ -115,7 +128,8 @@ struct WalletRow: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            Spacer(minLength: 0)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             if isActive {
                 Image(systemName: "checkmark")
                     .font(.body.weight(.semibold))
@@ -151,7 +165,21 @@ struct AddWalletView: View {
                     Label("Import a private key", systemImage: "key")
                 }
             } footer: {
-                Text("Each wallet has its own accounts. You can switch between wallets at any time.")
+                Text("Each wallet has its own accounts (a new wallet's recovery phrase gives a classic and a quantum-safe account). You can switch between wallets at any time.")
+            }
+            Section {
+                NavigationLink {
+                    QuantumWalletView(model: model, onFinished: onFinished)
+                } label: {
+                    Label("Secure Enclave key, no recovery phrase", systemImage: "lock.shield")
+                }
+                .disabled(!SecureKeyVault.supportsQuantumSafeKeys)
+            } header: {
+                Text("Advanced")
+            } footer: {
+                Text(SecureKeyVault.supportsQuantumSafeKeys
+                    ? "A quantum-safe key the Secure Enclave makes and keeps: it never leaves the chip, and there is no phrase to back it up."
+                    : "A quantum-safe key the Secure Enclave makes and keeps. Needs iOS 26 or newer.")
             }
         }
         .navigationTitle("Add wallet")

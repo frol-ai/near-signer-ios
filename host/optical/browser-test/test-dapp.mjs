@@ -24,6 +24,11 @@ const exec = page.frames().find((f) => f !== page.mainFrame());
 if (!exec) throw new Error("no executor iframe");
 console.log("executor h1:", await exec.textContent(".title").catch(() => "(none)"));
 console.log("executor path value:", await exec.inputValue("#path").catch(() => "(no #path)"));
+// A new connection starts on Quantum-safe; this test signs with the classic key.
+const preselected = await exec.$eval('input[name="account-type"]:checked', (radio) => radio.value);
+console.log("account type preselected:", preselected);
+if (preselected !== "ml-dsa-65") throw new Error(`a new connection starts on ${preselected}, not ml-dsa-65`);
+await exec.click('label[for="type-ed25519"]');
 await exec.click("#next");
 await page.waitForTimeout(1200);
 await shot(page, "dapp-executor-pubkey-codes");

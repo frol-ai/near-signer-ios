@@ -132,6 +132,16 @@ final class SecureKeyVault: KeyVault, @unchecked Sendable {
     /// secret`. Items written before carry only the wrapped secret, with the handle in a separate
     /// `enclave.<id>` item.
     private static let combinedFormat: UInt8 = 0x10
+    /// Item layout of a Secure Enclave key wallet: `0x20 | u16 BE handle length | ML-DSA-65 enclave key
+    /// handle | 1952-byte public key`. There is no secret to wrap: the key is the enclave's.
+    private static let enclaveKeyFormat: UInt8 = 0x20
+
+    /// Whether this phone can make quantum-safe keys: ML-DSA-65 in the Secure Enclave came with
+    /// iOS 26. The iOS Simulator keeps a software key instead, for development.
+    static var supportsQuantumSafeKeys: Bool {
+        guard #available(iOS 26, *) else { return false }
+        return true
+    }
 
     /// Read only once the phone is unlocked (UserDefaults are unreadable before the first unlock).
     private var installID: String {
@@ -162,10 +172,12 @@ final class SecureKeyVault: KeyVault, @unchecked Sendable {
     var strictUpgradePending: Bool { legacyStrictState != nil }
 
     /// Strict Face ID is on when every wallet's key is strict (read from the keychain, so it
-    /// survives a reinstall), or, without wallets, when it was chosen for new ones.
+    /// survives a reinstall), or, without wallets, when it was chosen for new ones. A quantum-safe
+    /// wallet keeps the setting it was made with (its enclave key cannot be re-made without
+    /// becoming another key), so it does not count.
     var strictBiometrics: Bool {
         if strictUpgradePending { return true }
-        let ids = registry.snapshot.walletIDs
+        let ids = registry.snapshot.wallets.filter { $0.kind != .secureEnclave }.map(\.id)
         guard !ids.isEmpty else { return strictPreferred }
         return ids.allSatisfy { readTag(SecureKeyVault.secretAccount($0))?.strict == true }
     }
@@ -233,9 +245,9 @@ final class SecureKeyVault: KeyVault, @unchecked Sendable {
             throw VaultError.biometryChanged
         }
         var failure: Error?
-        for id in registry.snapshot.walletIDs {
+        for wallet in registry.snapshot.wallets where wallet.kind != .secureEnclave {
             do {
-                try rewrap(walletID: id, strict: enabled, context: context)
+                try rewrap(walletID: wallet.id, strict: enabled, context: context)
             } catch {
                 failure = failure ?? error
             }
@@ -247,15 +259,29 @@ final class SecureKeyVault: KeyVault, @unchecked Sendable {
 
     // MARK: Wallets
 
-    /// Stores a new wallet's secret and adds the wallet, with Account 1, as the active wallet.
+    /// Stores a new wallet's secret and adds the wallet, with Account 1 (and, for a phrase,
+    /// Quantum-safe account 1), as the active wallet.
+    /// - Parameter phraseWords: how many words the recovery phrase has; nil for an imported key.
     @discardableResult
-    func addWallet(_ material: KeyMaterial, name: String = "") throws -> Wallet {
+    func addWallet(_ material: KeyMaterial, name: String = "", phraseWords: Int? = nil) throws -> Wallet {
         #if !targetEnvironment(simulator)
         guard SecureKeyVault.deviceHasPasscode else { throw VaultError.noPasscode }
         #endif
-        var wallet = Wallet(name: name, kind: material.derivesFromPath ? .recoveryPhrase : .privateKey)
-        let firstKey = try material.privateKey(for: .ledgerDefault).publicKey.rawRepresentation
-        try wallet.book.add(path: .ledgerDefault, publicKey: firstKey)
+        // An imported ML-DSA-65 seed signs in software, which CryptoKit has from iOS 26.
+        if material.singleKeyType == .mlDsa65 {
+            guard #available(iOS 26, *) else { throw KeyError.mlDsaUnavailable }
+        }
+        var wallet = Wallet(name: name, kind: material.derivesFromPath ? .recoveryPhrase : .privateKey, phraseWords: phraseWords)
+        // Account 1 in the key's tree: a single key's own, a phrase's ed25519 one.
+        let firstPath = BIP32Path.ledgerDefault.inTree(material.singleKeyType ?? .ed25519)
+        let firstKey = try material.publicKey(for: firstPath)
+        try wallet.book.add(path: firstPath, publicKey: firstKey)
+        // A phrase also gets Quantum-safe account 1, the same path in the ML-DSA-65 tree (NEP-649),
+        // when this iOS can derive it.
+        if wallet.canHaveQuantumSafeAccounts, SecureKeyVault.supportsQuantumSafeKeys {
+            let quantumPath = AccountBook.standardPath(index: 1, keyType: .mlDsa65)
+            try wallet.book.add(path: quantumPath, publicKey: try material.publicKey(for: quantumPath))
+        }
         try registry.snapshot.checkCanAdd(wallet)
         let tag = SecretTag(install: installID, kind: wallet.kind, firstKey: firstKey.hexString,
                             strict: strictBiometrics ? true : nil)
@@ -265,6 +291,47 @@ final class SecureKeyVault: KeyVault, @unchecked Sendable {
         try storeSecret(secret, for: wallet.id, tag: tag)
         do {
             // Saved before it counts as added; on failure the secret goes too.
+            try registry.update { try $0.add(wallet) }
+        } catch {
+            deleteSecret(for: wallet.id)
+            throw error
+        }
+        return registry.snapshot.wallet(id: wallet.id) ?? wallet
+    }
+
+    /// Makes a new ML-DSA-65 key in the Secure Enclave and adds it as a wallet of its own, active.
+    /// The key is generated in the enclave and never leaves it: there is no phrase to write down
+    /// and no export; it is bound to this phone, and gone with it. Its account is the key's
+    /// universal account (`0u…`). In the iOS Simulator, which has no Secure Enclave, a software
+    /// key from a random seed stands in, stored like the other secrets there.
+    @discardableResult
+    func addQuantumSafeWallet(name: String = "") throws -> Wallet {
+        guard #available(iOS 26, *) else { throw KeyError.mlDsaUnavailable }
+        #if !targetEnvironment(simulator)
+        guard SecureKeyVault.deviceHasPasscode else { throw VaultError.noPasscode }
+        guard SecureKeyVault.usesSecureEnclave else { throw VaultError.noSecureEnclave }
+        #endif
+        let strict = strictBiometrics
+        let item: Data
+        let publicKey: Data
+        if SecureKeyVault.usesSecureEnclave {
+            let key = try SecureEnclave.MLDSA65.PrivateKey(accessControl: try SecureKeyVault.accessControl(strict: strict))
+            let handle = key.dataRepresentation
+            guard handle.count <= Int(UInt16.max) else { throw VaultError.corrupted }
+            publicKey = key.publicKey.rawRepresentation
+            item = Data([SecureKeyVault.enclaveKeyFormat, UInt8(handle.count >> 8), UInt8(handle.count & 0xFF)]) + handle + publicKey
+        } else {
+            let material = KeyMaterial.mlDsa65(SecretBytes(try SecureRandom.bytes(32)))
+            publicKey = try material.publicKey(for: .ledgerDefault)
+            item = material.serialized
+        }
+        var wallet = Wallet(name: name, kind: .secureEnclave)
+        try wallet.book.add(path: .ledgerDefault, publicKey: publicKey, keyType: .mlDsa65)
+        try registry.snapshot.checkCanAdd(wallet)
+        wallet.fingerprint = publicKey
+        let tag = SecretTag(install: installID, kind: .secureEnclave, firstKey: publicKey.hexString, strict: strict ? true : nil)
+        try addItem(account: SecureKeyVault.secretAccount(wallet.id), data: item, tag: tag)
+        do {
             try registry.update { try $0.add(wallet) }
         } catch {
             deleteSecret(for: wallet.id)
@@ -293,16 +360,26 @@ final class SecureKeyVault: KeyVault, @unchecked Sendable {
         try registry.update { $0.removeAll() }
     }
 
-    /// Derives a public key for the app itself (Add account). Nothing is remembered.
+    /// Derives a public key for the app itself (Add account). Nothing is remembered. A quantum-safe
+    /// wallet has one key, known since it was made.
     func publicKey(walletID: UUID, path: BIP32Path, reason: String) async throws -> Data {
+        if let wallet = registry.snapshot.wallet(id: walletID), wallet.kind == .secureEnclave {
+            guard let account = wallet.account(for: path) else { throw KeyError.noKey }
+            return account.publicKey
+        }
         let material = try await unlock(walletID: walletID, reason: reason)
-        return try material.privateKey(for: path).publicKey.rawRepresentation
+        return try material.publicKey(for: path)
     }
 
     // MARK: KeyVault (host requests)
 
     func cachedPublicKey(for path: BIP32Path) async -> Data? {
         registry.snapshot.activeWallet?.account(for: path)?.publicKey
+    }
+
+    func hasTree(for path: BIP32Path, expecting expectedPublicKey: Data?) async -> Bool {
+        let wallet = registry.snapshot.walletForRequest(path: path, expectedPublicKey: expectedPublicKey)
+        return wallet?.singleKeyType.map { $0 == path.keyType } ?? true
     }
 
     func cachedPublicKey(for path: BIP32Path, expecting expectedPublicKey: Data?) async -> Data? {
@@ -322,17 +399,67 @@ final class SecureKeyVault: KeyVault, @unchecked Sendable {
         guard let wallet = registry.snapshot.walletForRequest(path: path, expectedPublicKey: expectedPublicKey) else {
             throw KeyError.noKey
         }
-        let material = try await unlock(walletID: wallet.id, reason: reason)
-        let key = try material.privateKey(for: path)
-        let publicKey = key.publicKey.rawRepresentation
-        if let expectedPublicKey, expectedPublicKey != publicKey {
-            throw SignerError.publicKeyMismatch(expected: PublicKey.ed25519(expectedPublicKey).description,
-                                                actual: PublicKey.ed25519(publicKey).description)
+        if wallet.kind == .secureEnclave, SecureKeyVault.usesSecureEnclave {
+            guard #available(iOS 26, *) else { throw KeyError.mlDsaUnavailable }
+            return try await signInEnclave(walletID: wallet.id, digest: digest, expectedPublicKey: expectedPublicKey, reason: reason)
         }
-        let signature = try key.signature(for: digest)
+        let material = try await unlock(walletID: wallet.id, reason: reason)
+        let publicKey = try material.publicKey(for: path)
+        if let expectedPublicKey, expectedPublicKey != publicKey {
+            throw SignerError.publicKeyMismatch(expected: SecureKeyVault.keyText(expectedPublicKey),
+                                                actual: SecureKeyVault.keyText(publicKey))
+        }
+        let result = try material.sign(digest, path: path)
         // Remembered only after the check: a failed request must not count as sharing the key.
         try? registry.update { $0.rememberAccount(walletID: wallet.id, path: path, publicKey: publicKey) }
-        return SignResult(signature: signature, publicKey: publicKey)
+        return result
+    }
+
+    /// Signs with a Secure Enclave key wallet's ML-DSA-65 key, inside the Secure Enclave, after Face ID
+    /// or the passcode (Face ID only for a strict key). The signature is checked against the
+    /// stored public key before it leaves: a damaged item can never answer with another key's.
+    @available(iOS 26, *)
+    private func signInEnclave(walletID: UUID, digest: Data, expectedPublicKey: Data?, reason: String) async throws -> SignResult {
+        let account = SecureKeyVault.secretAccount(walletID)
+        let strict = readTag(account)?.strict == true
+        let context = try await authenticate(reason: reason, biometricsOnly: strict)
+        guard let item = readItem(account) else { throw KeyError.noKey }
+        let (handle, publicKey) = try SecureKeyVault.enclaveKeyParts(item)
+        if let expectedPublicKey, expectedPublicKey != publicKey {
+            throw SignerError.publicKeyMismatch(expected: SecureKeyVault.keyText(expectedPublicKey),
+                                                actual: SecureKeyVault.keyText(publicKey))
+        }
+        let key: SecureEnclave.MLDSA65.PrivateKey
+        do {
+            key = try SecureEnclave.MLDSA65.PrivateKey(dataRepresentation: handle, authenticationContext: context)
+        } catch {
+            // A strict key stops working for good when the enrolled biometrics change.
+            throw strict ? VaultError.biometryChanged : VaultError.enclaveKeyFailed(error.localizedDescription)
+        }
+        let signature: Data
+        do {
+            signature = try key.signature(for: digest)
+        } catch {
+            throw strict ? VaultError.biometryChanged : VaultError.enclaveKeyFailed(error.localizedDescription)
+        }
+        guard try MLDSA65.PublicKey(rawRepresentation: publicKey).isValidSignature(signature, for: digest) else {
+            throw VaultError.corrupted
+        }
+        return SignResult(signature: signature, publicKey: publicKey, keyType: .mlDsa65)
+    }
+
+    /// The enclave key handle and public key of a Secure Enclave key wallet's item.
+    private static func enclaveKeyParts(_ item: Data) throws -> (handle: Data, publicKey: Data) {
+        let bytes = Data(item)
+        guard bytes.count > 3, bytes[0] == enclaveKeyFormat else { throw VaultError.corrupted }
+        let length = Int(bytes[1]) << 8 | Int(bytes[2])
+        guard bytes.count == 3 + length + KeyType.mlDsa65.publicKeyLength else { throw VaultError.corrupted }
+        return (bytes.subdata(in: 3..<(3 + length)), bytes.subdata(in: (3 + length)..<bytes.count))
+    }
+
+    /// `ed25519:…` or `ml-dsa-65:…` for raw key bytes.
+    private static func keyText(_ raw: Data) -> String {
+        PublicKey(raw: raw)?.description ?? raw.hexString
     }
 
     // MARK: Housekeeping
@@ -373,7 +500,7 @@ final class SecureKeyVault: KeyVault, @unchecked Sendable {
         for (id, tag) in secrets where !listed.contains(id) {
             guard let tag, tag.install == install, let key = Data(hexString: tag.firstKey) else { continue }
             var wallet = Wallet(id: id, name: "Recovered wallet", kind: tag.kind, fingerprint: key)
-            _ = try? wallet.book.add(path: .ledgerDefault, publicKey: key)
+            _ = try? wallet.book.add(path: .ledgerDefault, publicKey: key, keyType: SecureKeyVault.keyType(of: key))
             do {
                 try registry.update { try $0.add(wallet, activate: false) }
             } catch WalletError.duplicate {
@@ -393,7 +520,7 @@ final class SecureKeyVault: KeyVault, @unchecked Sendable {
     func restoreEarlierWallets(_ wallets: [EarlierWallet]) {
         for earlier in wallets {
             var wallet = Wallet(id: earlier.id, name: "Restored wallet", kind: earlier.kind, fingerprint: earlier.firstKey)
-            _ = try? wallet.book.add(path: .ledgerDefault, publicKey: earlier.firstKey)
+            _ = try? wallet.book.add(path: .ledgerDefault, publicKey: earlier.firstKey, keyType: SecureKeyVault.keyType(of: earlier.firstKey))
             do {
                 try registry.snapshot.checkCanAdd(wallet)
             } catch {
@@ -406,6 +533,11 @@ final class SecureKeyVault: KeyVault, @unchecked Sendable {
             retag(SecureKeyVault.enclaveAccount(earlier.id), tag: tag)
             try? registry.update { try $0.add(wallet, activate: false) }
         }
+    }
+
+    /// The tree of a wallet's Account 1 key, by its length (1952 bytes: ML-DSA-65).
+    private static func keyType(of firstKey: Data) -> KeyType {
+        PublicKey(raw: firstKey)?.keyType ?? .ed25519
     }
 
     /// Whether a wallet with the same secret and kind is listed. A recovery phrase is not
@@ -470,13 +602,19 @@ final class SecureKeyVault: KeyVault, @unchecked Sendable {
         try addItem(account: SecureKeyVault.secretAccount(id), data: item, tag: tag)
     }
 
-    /// Wraps `secret` to a new enclave key and returns the combined item data.
-    private func sealed(_ secret: Data, strict: Bool) throws -> Data {
+    /// The access control of an enclave key: Face ID / Touch ID / passcode, or with Strict Face ID
+    /// only the biometrics enrolled when the key is made.
+    private static func accessControl(strict: Bool) throws -> SecAccessControl {
         let flags: SecAccessControlCreateFlags = strict ? [.privateKeyUsage, .biometryCurrentSet] : [.privateKeyUsage, .userPresence]
         guard let access = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, flags, nil) else {
             throw VaultError.noPasscode
         }
-        let enclaveKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
+        return access
+    }
+
+    /// Wraps `secret` to a new enclave key and returns the combined item data.
+    private func sealed(_ secret: Data, strict: Bool) throws -> Data {
+        let enclaveKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: try SecureKeyVault.accessControl(strict: strict))
         let handle = enclaveKey.dataRepresentation
         guard handle.count <= Int(UInt16.max) else { throw VaultError.corrupted }
         return Data([SecureKeyVault.combinedFormat, UInt8(handle.count >> 8), UInt8(handle.count & 0xFF)])

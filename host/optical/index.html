@@ -19,6 +19,16 @@
   button:disabled { opacity: .5; cursor: default; }
   .row { display: flex; gap: 8px; margin-top: 12px; }
   .row > * { flex: 1; }
+  /* Choices one under the other, each a card that is the label of its radio, with a line under its name. */
+  .choices { display: flex; flex-direction: column; gap: 8px; }
+  .choice { display: flex; align-items: flex-start; gap: 10px; margin: 0; padding: 10px 12px; border: 1px solid #2c2c34; border-radius: 10px; background: #17171c; color: #e8e8ec; cursor: pointer; }
+  .choice:has(input:checked) { border-color: #2f6df6; background: rgba(47, 109, 246, 0.12); }
+  .choice:has(input:focus-visible) { outline: 2px solid #2f6df6; outline-offset: 2px; }
+  .choice input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; padding: 0; accent-color: #2f6df6; }
+  .choice-text { flex: 1; min-width: 0; }
+  .choice-title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-weight: 600; font-size: 14px; }
+  .choice-line { display: block; margin-top: 2px; color: #9a9aa6; font-size: 12.5px; line-height: 1.4; }
+  .tag { font-size: 11px; font-weight: 600; line-height: 1; padding: 3px 7px; border-radius: 999px; background: rgba(47, 109, 246, 0.2); color: #8fb0ff; white-space: nowrap; }
   #code { width: 100%; max-width: 560px; aspect-ratio: 1; background: white; border-radius: 12px; display: block; margin: 0 auto; }
   #code.small { width: var(--code-width); }
   #counter { text-align: center; color: #9a9aa6; margin-top: 10px; font-variant-numeric: tabular-nums; }
@@ -33,7 +43,7 @@
 <main>
   <section>
     <h1>NEAR Signer camera transfer</h1>
-    <p>Shows a request to the phone as a loop of QR codes, and reads its one-code answer. The format is in the README ("Camera transfer").</p>
+    <p>Shows a request to the phone as a loop of QR codes, and reads its answer: one code, or a loop of codes when the answer is an ML-DSA-65 key or signature. The format is in the README ("Camera transfer").</p>
     <label for="kind">Request</label>
     <select id="kind">
       <option value="transaction">Sign transaction (borsh, base64)</option>
@@ -43,10 +53,27 @@
     </select>
     <label for="payload">Payload</label>
     <textarea id="payload" placeholder="base64, e.g. near-cli-rs sign-later output"></textarea>
+    <label id="type-label">Account type</label>
+    <div class="choices" role="radiogroup" aria-labelledby="type-label">
+      <label class="choice" for="type-ml-dsa-65">
+        <input type="radio" name="account-type" id="type-ml-dsa-65" value="ml-dsa-65" checked aria-labelledby="type-ml-dsa-65-title" aria-describedby="type-ml-dsa-65-line">
+        <span class="choice-text">
+          <span class="choice-title" id="type-ml-dsa-65-title">Quantum-safe <span class="tag">Recommended</span></span>
+          <span class="choice-line" id="type-ml-dsa-65-line">Protected against quantum computers. Address starts with 0u.</span>
+        </span>
+      </label>
+      <label class="choice" for="type-ed25519">
+        <input type="radio" name="account-type" id="type-ed25519" value="ed25519" aria-labelledby="type-ed25519-title" aria-describedby="type-ed25519-line">
+        <span class="choice-text">
+          <span class="choice-title" id="type-ed25519-title">Classic (ed25519)</span>
+          <span class="choice-line" id="type-ed25519-line">Works with every NEAR app and Ledger.</span>
+        </span>
+      </label>
+    </div>
     <label for="path">Derivation path</label>
     <input id="path" value="m/44'/397'/0'/0'/1'">
     <label for="publicKey">Account key, to verify the signature (optional; read from a transaction or delegate action when it names one)</label>
-    <input id="publicKey" placeholder="ed25519:…">
+    <input id="publicKey" placeholder="ed25519:… or ml-dsa-65:…">
     <label for="fps">Speed</label>
     <select id="fps"><option value="10">10 /s</option><option value="15">15 /s</option><option value="20" selected>20 /s</option></select>
     <div class="row">
@@ -64,7 +91,7 @@
 
   <section>
     <h2>The phone's answer</h2>
-    <p>After approving, the phone shows one QR code. Hold it up to this computer's camera, or read a photo of it; typing the letters under it works too.</p>
+    <p>After approving, the phone shows one QR code, or a loop of them for a long answer. Hold it up to this computer's camera, or read a photo of a single code; typing or pasting the text under it works too.</p>
     <div class="row">
       <button id="camera">Use this computer's camera</button>
       <button id="photo" class="secondary">Read a photo of the code</button>
@@ -82,12 +109,14 @@
 <script src="vendor/qrcode-generator.js"></script>
 <script src="vendor/jsQR.js"></script>
 <script type="module">
-import { Sender, encodeRequest, parseResponse, randomSessionId, statusMessage } from "./optical.mjs";
+import {
+    ResponseReceiver, Sender, encodeRequest, parseResponse, randomSessionId, statusMessage,
+} from "./optical.mjs";
 import { qrMatrix, drawCanvas, fittingFragmentSize, codeWidth } from "./qr.mjs";
 import { codesInPhoto, isTouchDevice, openCamera, scanVideo } from "./scan.mjs";
 import {
-    NEP366_PREFIX, NEP413_PREFIX, base58Decode, base58Encode, base64ToBytes, bytesToBase64, concat,
-    delegatePublicKey, transactionPublicKey,
+    NEP366_PREFIX, NEP413_PREFIX, accountIdForPublicKey, base64ToBytes, bytesToBase64, concat,
+    delegatePublicKey, publicKeyBytes, publicKeyString, transactionPublicKey, withSignature,
 } from "./borsh.mjs";
 
 const $ = (id) => document.getElementById(id);
@@ -103,9 +132,30 @@ function stop() {
     $("stop").disabled = true;
 }
 
+// The account type picks which of the phone's keys at the path answers (the request's
+// instruction bit 0x40 asks for the ML-DSA-65 one; the path is the same for both). A transaction
+// or delegate action names its signer's key: pasting one moves the choice to that key's type,
+// since the phone refuses a request for the other.
+function keyTypeOfPayload() {
+    const kind = $("kind").value;
+    if (kind !== "transaction" && kind !== "nep366") return null;
+    try {
+        const payload = base64ToBytes($("payload").value);
+        const key = kind === "transaction" ? transactionPublicKey(payload) : delegatePublicKey(payload);
+        return key?.length === 1952 ? "ml-dsa-65" : key?.length === 32 ? "ed25519" : null;
+    } catch {
+        return null;
+    }
+}
+function followPayload() {
+    const keyType = keyTypeOfPayload();
+    if (keyType) $(`type-${keyType}`).checked = true;
+}
 $("kind").addEventListener("change", () => {
     $("payload").disabled = $("kind").value === "publicKey";
+    followPayload();
 });
+$("payload").addEventListener("input", followPayload);
 
 /// Raw DEFLATE of a payload worth compressing (64 bytes or more, and smaller once compressed), or
 /// undefined. Browsers without CompressionStream send the payload as it is.
@@ -127,10 +177,12 @@ $("start").addEventListener("click", async () => {
         const kind = $("kind").value;
         const payload = kind === "publicKey" ? new Uint8Array(0) : base64ToBytes($("payload").value);
         if (kind !== "publicKey" && payload.length === 0) throw new Error("Paste the payload first.");
-        const request = { kind, path: $("path").value, payload };
+        const keyType = document.querySelector('input[name="account-type"]:checked').value;
+        const request = { kind, path: $("path").value, keyType, payload };
         const given = $("publicKey").value.trim();
+        // The raw key: 32 bytes ed25519, 1952 ML-DSA-65.
         request.publicKey = given
-            ? base58Decode(given.replace(/^ed25519:/, ""))
+            ? publicKeyBytes(given).subarray(1)
             : kind === "transaction" ? transactionPublicKey(payload) : kind === "nep366" ? delegatePublicKey(payload) : null;
         const deflated = await deflateIfSmaller(payload);
         // Bytes per code from the width there is for the code; a small request gets a small code.
@@ -167,7 +219,11 @@ async function sha256(bytes) {
     return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
 }
 
+/// Checks an ed25519 signature when the browser can. WebCrypto has no ML-DSA-65: the network
+/// verifies those.
 async function verify(publicKey, digest, signature) {
+    if (publicKey.length === 1952 && signature.length === 3309) return "not verified: ML-DSA-65 is verified by the network, not by this browser";
+    if (publicKey.length !== 32 || signature.length !== 64) return "WRONG SIGNATURE: its type does not match the key's";
     try {
         const key = await crypto.subtle.importKey("raw", publicKey, { name: "Ed25519" }, false, ["verify"]);
         return (await crypto.subtle.verify("Ed25519", key, signature, digest)) ? "verified" : "WRONG SIGNATURE";
@@ -184,17 +240,26 @@ async function handle(text) {
     if (response.sessionId !== sender.sessionId) return show({ error: "This answer is for another request." }, false);
     const out = { status: response.status.toString(16).padStart(4, "0").toUpperCase(), statusMessage: statusMessage(response.status) };
     if (response.status !== 0x9000) return show(out, false);
-    if (request.kind === "publicKey") {
-        out.publicKey = `ed25519:${base58Encode(response.result)}`;
-        out.implicitAccountId = Array.from(response.result, (b) => b.toString(16).padStart(2, "0")).join("");
-    } else {
-        out.signature = bytesToBase64(response.result);
-        const digest =
-            request.kind === "transaction" ? await sha256(request.payload)
-            : request.kind === "nep413" ? await sha256(concat(NEP413_PREFIX, request.payload))
-            : await sha256(concat(NEP366_PREFIX, request.payload));
-        out.verification = request.publicKey ? await verify(request.publicKey, digest, response.result) : "not verified: no account key given";
-        if (request.kind !== "nep413") out.signedBase64 = bytesToBase64(concat(request.payload, Uint8Array.of(0), response.result));
+    // The result is typed by its length: a 32-byte ed25519 or 1952-byte ML-DSA-65 key, a 64-byte
+    // ed25519 or 3309-byte ML-DSA-65 signature.
+    try {
+        if (request.kind === "publicKey") {
+            out.publicKey = publicKeyString(response.result);
+            if (!out.publicKey.startsWith(`${request.keyType}:`)) throw new Error(`not the ${request.keyType} key asked for`);
+            // The implicit account (hex) of an ed25519 key; the universal account (0u…) of an
+            // ML-DSA-65 key, which its first deposit creates.
+            out.accountId = accountIdForPublicKey(out.publicKey);
+        } else {
+            out.signature = bytesToBase64(response.result);
+            const digest =
+                request.kind === "transaction" ? await sha256(request.payload)
+                : request.kind === "nep413" ? await sha256(concat(NEP413_PREFIX, request.payload))
+                : await sha256(concat(NEP366_PREFIX, request.payload));
+            out.verification = request.publicKey ? await verify(request.publicKey, digest, response.result) : "not verified: no account key given";
+            if (request.kind !== "nep413") out.signedBase64 = bytesToBase64(withSignature(request.payload, response.result));
+        }
+    } catch (error) {
+        return show({ ...out, error: `${error.message} (the result is ${response.result.length} bytes)` }, false);
     }
     show(out, true);
     stop();
@@ -217,13 +282,28 @@ function stopCamera() {
     $("video").style.display = "none";
 }
 
-// Codes read by the camera or found in a photo: the first that is an answer is checked like a typed one.
-function readCodes(codes) {
-    const text = codes.find((code) => parseResponse(code));
-    if (text) {
-        $("typed").value = text;
-        return handle(text);
+// Codes read by the camera or found in a photo, through `reader`, which assembles a loop of
+// answer frames: a complete answer is checked like a typed one, a loop in progress is reported.
+// A photo holds one frame of a loop at best: the camera, or pasting the text, is the way then.
+function readCodes(codes, reader, { photo = false } = {}) {
+    let outcome = { kind: "ignored" };
+    for (const code of codes) {
+        outcome = reader.receive(code);
+        if (outcome.kind === "complete") break;
     }
+    if (outcome.kind === "complete") {
+        $("typed").value = outcome.text;
+        return handle(outcome.text);
+    }
+    if (outcome.kind === "progress") {
+        const note = photo
+            ? "This answer is longer than one code: use the camera, or paste the text."
+            : `Reading the answer: ${outcome.known} of ${outcome.total} codes.`;
+        $("result").textContent = note;
+        $("result").className = "";
+        return;
+    }
+    if (outcome.kind === "invalid") return show({ error: "The answer didn't read correctly; hold the phone up again." }, false);
     show({ error: codes.length > 0 ? "That QR code isn't a NEAR Signer answer." : "No QR code in that photo." }, false);
 }
 
@@ -239,7 +319,8 @@ $("camera").addEventListener("click", async () => {
     video.srcObject = cameraStream;
     video.style.display = "block";
     await video.play();
-    stopScan = scanVideo(video, readCodes);
+    const reader = new ResponseReceiver();
+    stopScan = scanVideo(video, (codes) => readCodes(codes, reader));
 });
 
 $("photo").addEventListener("click", () => $("file").click());
@@ -248,7 +329,7 @@ $("file").addEventListener("change", async () => {
     $("file").value = ""; // the same photo can be chosen again
     if (!file) return;
     try {
-        await readCodes(await codesInPhoto(file));
+        await readCodes(await codesInPhoto(file), new ResponseReceiver(), { photo: true });
     } catch (error) {
         $("result").textContent = error.message;
     }

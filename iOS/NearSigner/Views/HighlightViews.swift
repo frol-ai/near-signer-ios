@@ -259,7 +259,7 @@ struct RecipientView: View {
     }
 
     private var badge: String {
-        if accountId.hasPrefix("0x") || accountId.hasPrefix("0s") { return String(accountId.prefix(2)) }
+        if accountId.hasPrefix("0x") || accountId.hasPrefix("0s") || accountId.hasPrefix("0u") { return String(accountId.prefix(2)) }
         return String(accountId.prefix(1)).uppercased()
     }
 
@@ -268,6 +268,7 @@ struct RecipientView: View {
         case "implicit account": return "Implicit account (named by a public key). Created by the transfer if it doesn't exist yet."
         case "ETH-implicit account": return "Ethereum-style account on NEAR"
         case "deterministic account": return "Contract account (deterministic)"
+        case "universal account": return "Universal account (named by the hash of its keys, such as a quantum-safe key). Created by the transfer if it doesn't exist yet."
         default: return "NEAR account"
         }
     }

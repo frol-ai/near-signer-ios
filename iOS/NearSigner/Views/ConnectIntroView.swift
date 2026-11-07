@@ -62,7 +62,7 @@ struct ConnectIntroView: View {
                 .tag(4)
 
                 IntroPage(title: "Show the answer back",
-                          text: "After you approve, this phone shows one QR code. Hold it up to your computer's camera, or type the letters under it.") {
+                          text: "After you approve, this phone shows one QR code (a short loop of them for a quantum-safe key). Hold it up to your computer's camera, or type or paste the letters under it.") {
                     AnswerCodeIllustration()
                 }
                 .tag(5)

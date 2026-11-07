@@ -46,6 +46,13 @@ changing behavior.
   otherwise they return nil and the raw request is shown. Never guess, never hide a field.
 - The phone signs only bytes it decoded, displayed, and re-encoded to the identical bytes. Unknown
   actions are refused, never blind-signed.
+- Keys are ed25519 or ML-DSA-65. A phrase holds both as two trees at the same paths (SLIP-10
+  `ed25519 seed`, NEP-649 `ML-DSA-65 seed`); `BIP32Path.keyType` names the tree, and requests
+  carry it (P1 bit `0x40` in APDUs, instruction bit `0x40` in camera messages). A single imported
+  key or Secure Enclave key answers its own tree only (`B00B` otherwise). Raw keys and signatures
+  are typed by length (32/1952, 64/3309). Answers longer than one QR code go as `NSR1:` frames.
+  NEP-649's vectors are in `QuantumKeyTests`. See README "Key types", "Wallets and accounts" and
+  "Answer frames" before changing any of it.
 - The Bluetooth and APDU behavior must stay compatible with near-connect, near-ledger-rs and Ledger
   Live (see README "Protocol"); check them before changing framing or status words.
 - A security fix gets a regression test in `Tests/NearSignerCoreTests/AuditRegressionTests.swift`.

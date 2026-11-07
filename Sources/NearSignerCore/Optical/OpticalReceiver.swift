@@ -17,14 +17,16 @@ public struct OpticalProgress: Equatable, Sendable {
     }
 }
 
-/// The phone's side: fed the text of every QR code the camera sees, it recovers the message by
+/// The receiving side: fed the text of every QR code the camera sees, it recovers the message by
 /// peeling (a mixed frame whose other fragments are known yields the missing one, which may in
-/// turn resolve earlier mixed frames). Not thread-safe; the owner serializes calls. After
-/// `.complete`, `progress` and `sessionId` stay until `reset()`, so the owner can read the
-/// session id for the response, and more frames of that session are duplicates.
+/// turn resolve earlier mixed frames). The phone receives requests (`OpticalFrame.prefix`); a
+/// computer receives a long answer the same way with `prefix: OpticalFrame.answerPrefix`. Not
+/// thread-safe; the owner serializes calls. After `.complete`, `progress` and `sessionId` stay
+/// until `reset()`, so the owner can read the session id for the response, and more frames of
+/// that session are duplicates.
 public final class OpticalReceiver {
     public enum Outcome: Equatable {
-        /// Not an `NS1:` frame: another QR code in view. Ignore silently.
+        /// Not a frame of this direction: another QR code in view. Ignore silently.
         case notAFrame
         /// The frame carried nothing new.
         case duplicate
@@ -59,8 +61,11 @@ public final class OpticalReceiver {
     private var finished = false
     private var otherSessionId: UInt32?
     private var otherSessionFrames = 0
+    private let prefix: String
 
-    public init() {}
+    public init(prefix: String = OpticalFrame.prefix) {
+        self.prefix = prefix
+    }
 
     public private(set) var progress: OpticalProgress?
 
@@ -78,7 +83,7 @@ public final class OpticalReceiver {
     }
 
     public func receive(_ text: String) -> Outcome {
-        guard let frame = OpticalFrame(text: text) else { return .notAFrame }
+        guard let frame = OpticalFrame(text: text), frame.prefix == prefix else { return .notAFrame }
         if let session {
             if frame.sessionId != session.id {
                 if otherSessionId == frame.sessionId {

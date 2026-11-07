@@ -1,10 +1,16 @@
 // Camera transfer: the computer shows a request to NEAR Signer as a loop of QR codes, and the
-// phone answers with one QR code. The format is specified in README.md ("Camera transfer").
+// phone answers with one QR code, or with a loop of its own when the answer is longer than one
+// code holds (an ML-DSA-65 key or signature). The format is specified in README.md ("Camera
+// transfer").
 //
 // This file is the codec only, with no dependencies, for Node and browsers alike. The QR codes
 // themselves are drawn by qr.mjs (terminal, canvas), the command line by near-signer-qr.mjs.
 
-const FRAME_PREFIX = "NS1:";
+/// The text before the base45 of a request frame, and of an answer frame: the same framing both
+/// ways, told apart by the prefix.
+export const REQUEST_PREFIX = "NS1:";
+export const RESPONSE_PREFIX = "NSR1:";
+const FRAME_PREFIX = REQUEST_PREFIX;
 const FRAME_HEADER = 19;
 const FRAME_TYPE = 0x01;
 const RESPONSE_TYPE = 0x02;
@@ -17,6 +23,10 @@ const KINDS = Object.fromEntries(Object.entries(INSTRUCTIONS).map(([kind, ins]) 
 /// Set on the instruction byte when the payload is sent as raw DEFLATE (RFC 1951), after its
 /// length as u32.
 export const COMPRESSED_FLAG = 0x80;
+/// Set on the instruction byte to ask for the ML-DSA-65 key at the path, clear for the ed25519
+/// one. The two key types are two trees of the same recovery phrase with the same paths
+/// (NEP-649), so the path alone does not say which; over Bluetooth, P1's bit 0x40 says it.
+export const ML_DSA_65_FLAG = 0x40;
 export const MAX_PAYLOAD = 1_600_000;
 
 // MARK: - Text encodings
@@ -175,9 +185,10 @@ export function randomSessionId() {
     return readU32(bytes, 0);
 }
 
-/// Splits a message into fragments and produces the frames, forever.
+/// Splits a message into fragments and produces the frames, forever. `prefix` is the text before
+/// the base45: `NS1:` for a request (the default), `NSR1:` for an answer, as the phone sends one.
 export class Sender {
-    constructor(message, { sessionId = randomSessionId(), fragmentSize = 500 } = {}) {
+    constructor(message, { sessionId = randomSessionId(), fragmentSize = 500, prefix = FRAME_PREFIX } = {}) {
         if (!(message instanceof Uint8Array)) throw new TypeError("message must be a Uint8Array");
         if (message.length < 1 || message.length > MAX_MESSAGE) throw new RangeError("message length out of range");
         if (!Number.isInteger(fragmentSize) || fragmentSize < 1 || fragmentSize > MAX_FRAGMENT) {
@@ -185,6 +196,7 @@ export class Sender {
         }
         this.message = message;
         this.sessionId = sessionId >>> 0;
+        this.prefix = prefix;
         // A short message is one fragment of its own size: padding would only make the code bigger.
         fragmentSize = Math.min(fragmentSize, message.length);
         this.fragmentSize = fragmentSize;
@@ -219,14 +231,14 @@ export class Sender {
 
     /// The text of frame `sequence`, to put in a QR code.
     frame(sequence) {
-        return FRAME_PREFIX + base45Encode(this.frameBytes(sequence));
+        return this.prefix + base45Encode(this.frameBytes(sequence));
     }
 }
 
-/// The fields of a frame text, or null if it is not one.
-export function parseFrame(text) {
-    if (typeof text !== "string" || !text.startsWith(FRAME_PREFIX)) return null;
-    const bytes = base45Decode(text.slice(FRAME_PREFIX.length));
+/// The fields of a frame text, or null if it is not one (of the given prefix).
+export function parseFrame(text, prefix = FRAME_PREFIX) {
+    if (typeof text !== "string" || !text.startsWith(prefix)) return null;
+    const bytes = base45Decode(text.slice(prefix.length));
     if (!bytes || bytes.length < FRAME_HEADER || bytes[0] !== FRAME_TYPE) return null;
     const frame = {
         sessionId: readU32(bytes, 1),
@@ -245,9 +257,11 @@ export function parseFrame(text) {
 }
 
 /// Collects frames and recovers the message by peeling: a mixed frame whose other fragments are
-/// known yields the missing one, which may in turn resolve earlier mixed frames.
+/// known yields the missing one, which may in turn resolve earlier mixed frames. `prefix` picks
+/// the frames it reads: requests (`NS1:`, the default) or the phone's answers (`NSR1:`).
 export class Receiver {
-    constructor() {
+    constructor({ prefix = FRAME_PREFIX } = {}) {
+        this.prefix = prefix;
         this.reset();
     }
 
@@ -266,7 +280,7 @@ export class Receiver {
     /// Feeds one scanned text. The result's `kind` is "notAFrame", "otherSession", "duplicate",
     /// "progress", "complete" (with `message`) or "invalid" (with `reason`).
     receive(text) {
-        const frame = parseFrame(text);
+        const frame = parseFrame(text, this.prefix);
         return frame ? this.feed(frame) : { kind: "notAFrame" };
     }
 
@@ -403,17 +417,20 @@ export function pathString(bytes) {
     return `m/${levels.join("/")}`;
 }
 
-/// The message a transfer carries: instruction, path, payload. `deflated` is the payload as raw
-/// DEFLATE, made by the caller (the codec has no compressor); it is sent instead of the payload
-/// when it is shorter, with the compressed flag and the payload's length. Never for a public key.
-export function encodeRequest({ kind, path, payload = new Uint8Array(0), deflated }) {
+/// The message a transfer carries: instruction, path, payload. `keyType` ("ed25519", the
+/// default, or "ml-dsa-65") picks the phone's key at the path, with the ML-DSA-65 flag.
+/// `deflated` is the payload as raw DEFLATE, made by the caller (the codec has no compressor); it
+/// is sent instead of the payload when it is shorter, with the compressed flag and the payload's
+/// length. Never for a public key.
+export function encodeRequest({ kind, path, payload = new Uint8Array(0), deflated, keyType = "ed25519" }) {
     const instruction = INSTRUCTIONS[kind];
     if (instruction === undefined) throw new RangeError(`unknown request kind: ${kind}`);
+    if (keyType !== "ed25519" && keyType !== "ml-dsa-65") throw new RangeError(`unknown key type: ${keyType}`);
     if (payload.length > MAX_PAYLOAD) throw new RangeError(`payload of ${payload.length} bytes is over the limit`);
     const compress = kind !== "publicKey" && deflated && payload.length > 0 && deflated.length < payload.length;
     const body = compress ? deflated : payload;
     const message = new Uint8Array(21 + (compress ? 4 : 0) + body.length);
-    message[0] = compress ? instruction | COMPRESSED_FLAG : instruction;
+    message[0] = instruction | (compress ? COMPRESSED_FLAG : 0) | (keyType === "ml-dsa-65" ? ML_DSA_65_FLAG : 0);
     message.set(pathBytes(path), 1);
     if (compress) {
         writeU32(message, 21, payload.length);
@@ -424,19 +441,20 @@ export function encodeRequest({ kind, path, payload = new Uint8Array(0), deflate
     return message;
 }
 
-/// `{kind, path, payload}`, or for a compressed message `{kind, path, compressed: true,
-/// inflatedLength, deflated}` (see `inflateRequest`); null for anything else.
+/// `{kind, path, keyType, payload}`, or for a compressed message `{kind, path, keyType,
+/// compressed: true, inflatedLength, deflated}` (see `inflateRequest`); null for anything else.
 export function parseRequest(message) {
     if (!(message instanceof Uint8Array) || message.length < 21) return null;
     const compressed = (message[0] & COMPRESSED_FLAG) !== 0;
-    const kind = KINDS[message[0] & ~COMPRESSED_FLAG];
+    const keyType = message[0] & ML_DSA_65_FLAG ? "ml-dsa-65" : "ed25519";
+    const kind = KINDS[message[0] & ~(COMPRESSED_FLAG | ML_DSA_65_FLAG)];
     if (!kind) return null;
     const path = pathString(message.subarray(1, 21));
-    if (!compressed) return { kind, path, payload: message.subarray(21) };
+    if (!compressed) return { kind, path, keyType, payload: message.subarray(21) };
     if (kind === "publicKey" || message.length < 26) return null;
     const inflatedLength = readU32(message, 21);
     if (inflatedLength < 1 || inflatedLength > MAX_PAYLOAD) return null;
-    return { kind, path, compressed: true, inflatedLength, deflated: message.subarray(25) };
+    return { kind, path, keyType, compressed: true, inflatedLength, deflated: message.subarray(25) };
 }
 
 /// A parsed request with its payload inflated, using `inflate(bytes, expectedLength)` from the
@@ -447,10 +465,13 @@ export function inflateRequest(parsed, inflate) {
     if (!(payload instanceof Uint8Array) || payload.length !== parsed.inflatedLength) {
         throw new RangeError(`the payload inflates to ${payload?.length ?? "?"} bytes, not ${parsed.inflatedLength}`);
     }
-    return { kind: parsed.kind, path: parsed.path, payload };
+    return { kind: parsed.kind, path: parsed.path, keyType: parsed.keyType, payload };
 }
 
-export function encodeResponse({ sessionId, status, result = new Uint8Array(0) }) {
+/// The bytes of the phone's answer: type, session id, status, result, CRC-32. The result is
+/// typed by its length: a 32-byte ed25519 or 1952-byte ML-DSA-65 key, a 64-byte ed25519 or
+/// 3309-byte ML-DSA-65 signature; empty on an error.
+export function encodeResponseBytes({ sessionId, status, result = new Uint8Array(0) }) {
     const bytes = new Uint8Array(11 + result.length);
     bytes[0] = RESPONSE_TYPE;
     writeU32(bytes, 1, sessionId >>> 0);
@@ -458,16 +479,74 @@ export function encodeResponse({ sessionId, status, result = new Uint8Array(0) }
     bytes[6] = status & 0xff;
     bytes.set(result, 7);
     writeU32(bytes, 7 + result.length, crc32(bytes.subarray(0, 7 + result.length)));
+    return bytes;
+}
+
+/// The text of an answer, as the phone shows it under one code and as it is typed or pasted:
+/// Crockford base32 of the bytes.
+export function responseText(bytes) {
     return base32Encode(bytes);
+}
+
+export function encodeResponse(response) {
+    return responseText(encodeResponseBytes(response));
+}
+
+/// The fields of an answer's bytes, whatever the result's length, or null if they are not one
+/// (the CRC fails).
+export function parseResponseBytes(bytes) {
+    if (!(bytes instanceof Uint8Array) || bytes.length < 11 || bytes[0] !== RESPONSE_TYPE) return null;
+    const body = bytes.length - 4;
+    if (crc32(bytes.subarray(0, body)) !== readU32(bytes, body)) return null;
+    return { sessionId: readU32(bytes, 1), status: (bytes[5] << 8) | bytes[6], result: bytes.subarray(7, body) };
 }
 
 /// The response the phone shows, or null if the text is not one (a typo fails the CRC).
 export function parseResponse(text) {
+    if (typeof text !== "string") return null;
     const bytes = base32Decode(text);
-    if (!bytes || bytes.length < 11 || bytes[0] !== RESPONSE_TYPE) return null;
-    const body = bytes.length - 4;
-    if (crc32(bytes.subarray(0, body)) !== readU32(bytes, body)) return null;
-    return { sessionId: readU32(bytes, 1), status: (bytes[5] << 8) | bytes[6], result: bytes.subarray(7, body) };
+    return bytes ? parseResponseBytes(bytes) : null;
+}
+
+/// Collects the phone's answer from whatever a camera sees: one code holding the answer's text,
+/// or the frames of an `NSR1:` loop, which the phone shows when the answer is longer than one
+/// code (an ML-DSA-65 key or signature). Feed it every code read; `receive` returns `kind`
+/// "complete" (with `response`, the parsed answer, and `text`, its typed form), "progress"
+/// (another frame of the loop), "ignored" (not an answer of either form, or a stray frame of
+/// another loop) or "invalid" (a loop that assembled into something wrong, with `reason`), each
+/// with `known` and `total`, the frames of the loop in hand and needed.
+export class ResponseReceiver {
+    constructor() {
+        this.frames = new Receiver({ prefix: RESPONSE_PREFIX });
+    }
+
+    reset() {
+        this.frames.reset();
+    }
+
+    receive(text) {
+        const single = parseResponse(text);
+        if (single) return { kind: "complete", response: single, text, known: 1, total: 1 };
+        const outcome = this.frames.receive(text);
+        const { received: known = 0, total = 0 } = this.frames.progress ?? {};
+        switch (outcome.kind) {
+            case "complete": {
+                const response = parseResponseBytes(outcome.message);
+                if (!response) {
+                    this.reset();
+                    return { kind: "invalid", reason: "notAResponse", known: 0, total: 0 };
+                }
+                return { kind: "complete", response, text: responseText(outcome.message), known, total };
+            }
+            case "progress":
+            case "duplicate":
+                return { kind: "progress", known, total };
+            case "invalid":
+                return { kind: "invalid", reason: outcome.reason, known, total };
+            default:
+                return { kind: "ignored", known, total };
+        }
+    }
 }
 
 export const STATUS_MESSAGES = {

@@ -43,7 +43,7 @@ struct ConnectGuideView: View {
                     GuideStep(number: 2, title: "Tap Scan from computer",
                               text: "Point this phone's camera at the codes until the request appears. Check it, then approve with Face ID.")
                     GuideStep(number: 3, title: "Show the answer back",
-                              text: "The phone shows one QR code. Hold it up to your computer's camera, or type the letters under it.")
+                              text: "The phone shows one QR code (a short loop of them for a quantum-safe key). Hold it up to your computer's camera, or type or paste the letters under it.")
                 } header: {
                     Text("Without Bluetooth")
                 } footer: {

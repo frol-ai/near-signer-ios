@@ -203,24 +203,36 @@ private struct ResponseView: View {
                 if let explanation {
                     WarningCard(text: explanation + " This code tells your computer.")
                 }
-                QRCodeView(value: response.text)
-                    .frame(maxWidth: 300)
-                Text("Show this code to your computer's camera, or type it there.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                if response.fitsOneCode {
+                    QRCodeView(value: response.text)
+                        .frame(maxWidth: 300)
+                    Text("Show this code to your computer's camera, or type it there.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                } else if let frames = try? response.frames() {
+                    // A quantum-safe key or signature: more than one code holds, so a loop of
+                    // codes for the camera, and the text to paste.
+                    AnimatedCodeView(sender: frames)
+                        .frame(maxWidth: 300)
+                    Text("Show these codes to your computer's camera until it has them all, or copy the code and paste it there.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
                 DataText(response.groupedText)
                     .font(.callout.monospaced())
                     .multilineTextAlignment(.center)
+                    .lineLimit(response.fitsOneCode ? nil : 6)
                     .valueMenu(response.text, title: "Answer")
                 // For a phone that is online: Universal Clipboard pastes it on a Mac.
                 CopyButton(value: response.text, label: "Copy code")
                     .secondaryActionStyle()
                     .controlSize(.small)
                 if response.status == .ok {
-                    Text(response.result.count == 32
+                    Text(PublicKey(raw: response.result) != nil
                         ? "It carries your account's public key; the computer checks it."
-                        : "It carries the signature; the computer checks it against your account's key before using it.")
+                        : "It carries the signature; the computer or the network checks it against your account's key before using it.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)

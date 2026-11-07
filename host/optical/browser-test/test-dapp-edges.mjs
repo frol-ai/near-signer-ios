@@ -38,12 +38,13 @@ await page.waitForTimeout(1200);
 console.log("after cancel, dapp log:", (await page.textContent("#log")).trim().slice(0, 120));
 console.log("iframe still open:", !!exec());
 
-// 2. Manual account that does not hold the key.
+// 2. Manual account that does not hold the key (the classic key: the implicit account signs below).
 await page.click("#connect");
 await page.waitForTimeout(1500);
 await page.locator('.connect-item[data-type="near-signer-qr"]').first().click();
 await page.waitForTimeout(2000);
 f = exec();
+await f.click('label[for="type-ed25519"]');
 await f.click("#next");
 await page.waitForTimeout(800);
 const req = await collectRequest(f, { timeoutMs: 30000 });
