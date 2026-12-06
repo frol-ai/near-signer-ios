@@ -14138,10 +14138,10 @@ async function bleRequest(link, { kind, path, keyType = "ed25519", payload = new
 // by their length. An ML-DSA-65 key's own
 // account is a universal account (NEP-655), "0u…", created by its first deposit: before its first
 // transaction or delegate action the executor checks the account. On mainnet it first asks the
-// account sponsor (helper.trezu.near) to create and activate it with the phone's key, for free;
-// otherwise, or when the sponsor can't, it asks for the deposit when there is none, and has the
-// phone sign the activation transaction when the account is still uninitialized (one more
-// request, "Activate the account"), then goes on with the app's request.
+// account sponsor (helper.trezu.near, create_universal_account) to create and activate it with the
+// phone's key, for free; otherwise, or when the sponsor can't, it asks for the deposit when there
+// is none, and has the phone sign the activation transaction when the account is still
+// uninitialized (one more request, "Activate the account"), then goes on with the app's request.
 //
 // This file is the executor's own code. scripts/build-optical-executor.mjs bundles it with the
 // codec (optical.mjs, qr.mjs, borsh.mjs), the Bluetooth transport (ble.js) and the vendored QR
@@ -14932,18 +14932,18 @@ async function waitForAccessKey(network, accountId, publicKey, attempts = 20) {
 
 // On mainnet, the account sponsor contract on helper.trezu.near
 // (https://github.com/NEAR-DevHub/near-account-sponsor) creates an ML-DSA-65 key's universal
-// account ("0u…") and activates it, with the key as its only access key and no deposit. It is
-// called with the function-call key near-connect's Ledger executor ships (near/near-connect-ledger,
-// ledger-executor.js). That key is public on purpose: it can only call create_named_account and
-// create_implicit_account on helper.trezu.near, the contract attaches no deposit and rate-limits
-// creations, and create_implicit_account only creates the 0u… account of the key it is given
-// (`public_key`). A sponsor that can't (an older contract, the rate limit, a network error) leaves
-// the deposit and the phone's own activation transaction.
+// account ("0u…") and activates it, with the key as its only access key and no deposit: its
+// create_universal_account takes the account's key-only state init (the account id is derived
+// from it, so the sponsor can only create the account those bytes describe). It is called with a
+// function-call key that is public on purpose: it can only call create_universal_account on
+// helper.trezu.near, the contract attaches no deposit and rate-limits creations. The call burns
+// about 10 TGas. A sponsor that can't (the rate limit, a network error) leaves the deposit and the
+// phone's own activation transaction.
 const SPONSOR_NETWORK = "mainnet";
 const SPONSOR_ACCOUNT_ID = "helper.trezu.near";
 const SPONSOR_PRIVATE_KEY =
-    "ed25519:2SnNSsd7g67Be3jvF8cnxA8eps87hTKXrdw3YFPT1Bvx2VvAUfS3Q6PiczSN36sNoPrMQ2uZhJfZuPQ7mNcqpw38";
-const SPONSOR_CALL_GAS = 50_000_000_000_000n; // 50 TGas
+    "ed25519:2YWzc5xTm4FkjVNpxEPJQkTAm24TAHJ9QmWpR92cARoLHvkx9LmVMzNiVJYgnE4XMchfymxAdVHSuZC7mbGNmoWL";
+const SPONSOR_CALL_GAS = 30_000_000_000_000n; // 30 TGas
 
 function base64Url(bytes) {
     return bytesToBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -14989,17 +14989,13 @@ async function callSponsor(methodName, args) {
     }
 }
 
-/// Has the sponsor create and activate an ML-DSA-65 key's universal account (missing, or funded
-/// and uninitialized); true once the call succeeded. Mainnet only. False, never an error, when it
-/// couldn't: the caller goes on without it.
-async function activateThroughSponsor(network, account) {
-    if (network !== SPONSOR_NETWORK || !account.publicKey.startsWith("ml-dsa-65:")) return false;
-    const handle = `ml-dsa-65-hash:${base58Encode(mlDsa65Handle(publicKeyBytes(account.publicKey).subarray(1)))}`;
+/// Has the sponsor create and activate the universal account of a key-only state init (missing,
+/// or funded and uninitialized); true once the call succeeded. Mainnet only. False, never an
+/// error, when it couldn't: the caller goes on without it.
+async function activateThroughSponsor(network, stateInit) {
+    if (network !== SPONSOR_NETWORK) return false;
     try {
-        const outcome = await callSponsor("create_implicit_account", {
-            account_id: account.accountId,
-            public_key: handle,
-        });
+        const outcome = await callSponsor("create_universal_account", { state_init: bytesToBase64(stateInit) });
         const failure = outcomeFailure(outcome, network);
         if (failure) {
             console.warn("[NEAR Signer] the account sponsor could not activate the account:", failure);
@@ -15310,7 +15306,7 @@ class NearSignerQRWallet {
             throw new Error(`${account.accountId} is not the account of the phone's key: it can't activate it.`);
         }
         await showLoading("Activating the account…", "Free, through the NEAR account sponsor");
-        if (await activateThroughSponsor(network, account)) {
+        if (await activateThroughSponsor(network, stateInit)) {
             await waitForAccessKey(network, account.accountId, account.publicKey);
             return;
         }

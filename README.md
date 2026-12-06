@@ -779,9 +779,9 @@ its universal account, "Quantum-safe account of this key". Before that account's
 transaction or delegate action the executor looks it up. On mainnet, one that does not exist yet
 or is funded but not activated is first created and activated for free by the account sponsor
 contract on `helper.trezu.near` ([near-account-sponsor](https://github.com/NEAR-DevHub/near-account-sponsor)):
-`create_implicit_account` with the `0u…` id and the key's `ml-dsa-65-hash:` handle, signed with
-the public function-call key near-connect's Ledger executor ships, 50 TGas, no deposit. When the
-sponsor can't (testnet, its rate limit, a contract without ML-DSA-65 support), one that does not
+`create_universal_account` with the account's key-only state init, signed with a public
+function-call key that can call only that method, 30 TGas (about 10 burnt), no deposit. When the
+sponsor can't (testnet, its rate limit, a network error), one that does not
 exist yet asks for its first deposit (the id to copy, then "I've sent it, check again"); one funded
 but not activated gets one more request from the phone, "Activate the account" (signer and
 receiver the account, one key-only `UniversalStateInit`, nonce `bootstrap_nonce + 1`). The app's
