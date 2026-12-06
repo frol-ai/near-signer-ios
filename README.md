@@ -1,6 +1,6 @@
 # NEAR Signer: near-connect executor (GitHub Pages)
 
-Built files from `host/optical/` of [frol-ai/near-signer-ios@feat/mldsa-sponsor-activation](https://github.com/frol-ai/near-signer-ios/tree/0fa6484378bdfe574fa706ff1b01e283a27ad3be) (commit `0fa6484378bdfe574fa706ff1b01e283a27ad3be`, on top of near/near-signer-ios feat/mldsa-keys).
+Built files from `host/optical/` of [frol-ai/near-signer-ios@feat/mldsa-sponsor-activation](https://github.com/frol-ai/near-signer-ios/tree/bfff96461906b694dfda7f48aedcd02bc1e9cfc6) (commit `bfff96461906b694dfda7f48aedcd02bc1e9cfc6`, on top of near/near-signer-ios feat/mldsa-keys).
 
 - `near-signer-qr-executor.js`: the near-connect sandbox executor
 - `near-signer-qr-camera.html`: the camera page the executor opens (manifest `allowsOpen`)
