@@ -14137,8 +14137,10 @@ async function bleRequest(link, { kind, path, keyType = "ed25519", payload = new
 // prefix, and every later request for it follows that key, not the control; the answers are typed
 // by their length. An ML-DSA-65 key's own
 // account is a universal account (NEP-655), "0u…", created by its first deposit: before its first
-// transaction or delegate action the executor checks the account, asks for the deposit when
-// there is none, and has the phone sign the activation transaction when the account is still
+// transaction or delegate action the executor checks the account. On mainnet it first asks the
+// account sponsor (helper.trezu.near, create_universal_account) to create and activate it with the
+// phone's key, for free; otherwise, or when the sponsor can't, it asks for the deposit when there
+// is none, and has the phone sign the activation transaction when the account is still
 // uninitialized (one more request, "Activate the account"), then goes on with the app's request.
 //
 // This file is the executor's own code. scripts/build-optical-executor.mjs bundles it with the
@@ -14926,6 +14928,86 @@ async function waitForAccessKey(network, accountId, publicKey, attempts = 20) {
     }
 }
 
+// MARK: - Account sponsor
+
+// On mainnet, the account sponsor contract on helper.trezu.near
+// (https://github.com/NEAR-DevHub/near-account-sponsor) creates an ML-DSA-65 key's universal
+// account ("0u…") and activates it, with the key as its only access key and no deposit: its
+// create_universal_account takes the account's key-only state init (the account id is derived
+// from it, so the sponsor can only create the account those bytes describe). It is called with a
+// function-call key that is public on purpose: it can only call create_universal_account on
+// helper.trezu.near, the contract attaches no deposit and rate-limits creations. The call burns
+// about 10 TGas. A sponsor that can't (the rate limit, a network error) leaves the deposit and the
+// phone's own activation transaction.
+const SPONSOR_NETWORK = "mainnet";
+const SPONSOR_ACCOUNT_ID = "helper.trezu.near";
+const SPONSOR_PRIVATE_KEY =
+    "ed25519:2YWzc5xTm4FkjVNpxEPJQkTAm24TAHJ9QmWpR92cARoLHvkx9LmVMzNiVJYgnE4XMchfymxAdVHSuZC7mbGNmoWL";
+const SPONSOR_CALL_GAS = 30_000_000_000_000n; // 30 TGas
+
+function base64Url(bytes) {
+    return bytesToBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/// The sponsor key's signature of a transaction (WebCrypto Ed25519).
+async function signWithSponsorKey(transaction) {
+    const keyBytes = base58Decode(SPONSOR_PRIVATE_KEY.slice("ed25519:".length));
+    const key = await crypto.subtle.importKey(
+        "jwk",
+        { kty: "OKP", crv: "Ed25519", d: base64Url(keyBytes.subarray(0, 32)), x: base64Url(keyBytes.subarray(32, 64)) },
+        { name: "Ed25519" },
+        false,
+        ["sign"],
+    );
+    return new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key, await sha256(transaction)));
+}
+
+/// Calls a method of the sponsor contract with its key; resolves to the execution outcome.
+async function callSponsor(methodName, args) {
+    const publicKey = `ed25519:${base58Encode(base58Decode(SPONSOR_PRIVATE_KEY.slice("ed25519:".length)).subarray(32, 64))}`;
+    // Everyone shares this key, so a nonce can be taken between reading and sending it: re-read
+    // and try again a few times.
+    for (let attempt = 0; ; attempt++) {
+        const { accessKey, block } = await accessKeyAndBlock(SPONSOR_NETWORK, SPONSOR_ACCOUNT_ID, publicKey);
+        const transaction = buildTransaction({
+            signerId: SPONSOR_ACCOUNT_ID,
+            publicKey,
+            nonce: BigInt(accessKey.nonce) + 1n + BigInt(Math.floor(Math.random() * 1000)),
+            receiverId: SPONSOR_ACCOUNT_ID,
+            blockHash: block.header.hash,
+            actions: [{ type: "FunctionCall", params: { methodName, args, gas: SPONSOR_CALL_GAS, deposit: 0n } }],
+        });
+        try {
+            return await sendTransaction(
+                SPONSOR_NETWORK,
+                withSignature(transaction, await signWithSponsorKey(transaction)),
+            );
+        } catch (error) {
+            if (attempt < 3 && /nonce/i.test(error.message)) continue;
+            throw error;
+        }
+    }
+}
+
+/// Has the sponsor create and activate the universal account of a key-only state init (missing,
+/// or funded and uninitialized); true once the call succeeded. Mainnet only. False, never an
+/// error, when it couldn't: the caller goes on without it.
+async function activateThroughSponsor(network, stateInit) {
+    if (network !== SPONSOR_NETWORK) return false;
+    try {
+        const outcome = await callSponsor("create_universal_account", { state_init: bytesToBase64(stateInit) });
+        const failure = outcomeFailure(outcome, network);
+        if (failure) {
+            console.warn("[NEAR Signer] the account sponsor could not activate the account:", failure);
+            return false;
+        }
+        return true;
+    } catch (error) {
+        console.warn("[NEAR Signer] the account sponsor is unreachable:", error);
+        return false;
+    }
+}
+
 /// The failure in a transaction's outcome, as a sentence, or null when it succeeded.
 function outcomeFailure(outcome, network) {
     const failure = outcome?.status?.Failure;
@@ -15207,8 +15289,9 @@ class NearSignerQRWallet {
     }
 
     /// Before a universal account's first transaction or delegate action: nothing for any other
-    /// account, or for one that is active. One that does not exist yet needs a deposit, asked for
-    /// on the screen; one that is funded but uninitialized gets its bootstrap transaction (NEP-655):
+    /// account, or for one that is active. On mainnet the account sponsor creates or activates it
+    /// first (activateThroughSponsor). Otherwise, one that does not exist yet needs a deposit, asked
+    /// for on the screen; one that is funded but uninitialized gets its bootstrap transaction (NEP-655):
     /// signer and receiver the account itself, the key the phone's, the nonce the one the deposit
     /// set, and one action, UniversalStateInit with the key-only state init the id was derived
     /// from. The phone shows it as "Activate the account"; once it is final, the app's request
@@ -15217,16 +15300,22 @@ class NearSignerQRWallet {
         if (!isUniversalAccountId(account.accountId)) return;
         await showLoading("Checking the account…");
         let state = await universalAccountState(network, account.accountId);
+        if (state.state === "active") return;
+        const stateInit = keyOnlyStateInit(publicKeyHandleBytes(account.publicKey));
+        if (universalAccountId(stateInit) !== account.accountId) {
+            throw new Error(`${account.accountId} is not the account of the phone's key: it can't activate it.`);
+        }
+        await showLoading("Activating the account…", "Free, through the NEAR account sponsor");
+        if (await activateThroughSponsor(network, stateInit)) {
+            await waitForAccessKey(network, account.accountId, account.publicKey);
+            return;
+        }
         while (state.state === "missing") {
             await promptForDeposit(network, account.accountId);
             await showLoading("Checking the account…");
             state = await universalAccountState(network, account.accountId);
         }
         if (state.state !== "uninitialized") return;
-        const stateInit = keyOnlyStateInit(publicKeyHandleBytes(account.publicKey));
-        if (universalAccountId(stateInit) !== account.accountId) {
-            throw new Error(`${account.accountId} is not the account of the phone's key: it can't activate it.`);
-        }
         const block = await rpc(network, "block", { finality: "final" });
         const transaction = buildTransaction({
             signerId: account.accountId,

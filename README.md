@@ -776,11 +776,16 @@ names its key's type (instruction bit `40`, P1 bit `40` over Bluetooth). The sta
 the same choice, which follows a pasted transaction or delegate action to the type of the key it
 names. A quantum-safe account's list entry is
 its universal account, "Quantum-safe account of this key". Before that account's first
-transaction or delegate action the executor looks it up: one that does not exist yet asks for its
-first deposit (the id to copy, then "I've sent it, check again"); one funded but not activated
-gets one more request from the phone, "Activate the account" (signer and receiver the account,
-one key-only `UniversalStateInit`, nonce `bootstrap_nonce + 1`), and the app's request follows
-once the key is on the chain. The executor trusts ML-DSA-65 signatures (WebCrypto has none); the
+transaction or delegate action the executor looks it up. On mainnet, one that does not exist yet
+or is funded but not activated is first created and activated for free by the account sponsor
+contract on `helper.trezu.near` ([near-account-sponsor](https://github.com/NEAR-DevHub/near-account-sponsor)):
+`create_universal_account` with the account's key-only state init, signed with a public
+function-call key that can call only that method, 30 TGas (about 10 burnt), no deposit. When the
+sponsor can't (testnet, its rate limit, a network error), one that does not
+exist yet asks for its first deposit (the id to copy, then "I've sent it, check again"); one funded
+but not activated gets one more request from the phone, "Activate the account" (signer and
+receiver the account, one key-only `UniversalStateInit`, nonce `bootstrap_nonce + 1`). The app's
+request follows once the key is on the chain. The executor trusts ML-DSA-65 signatures (WebCrypto has none); the
 network verifies them. In a browser with Web Bluetooth (Chrome, Edge) every request screen also
 offers **Use Bluetooth instead**: Connect over Bluetooth (the browser's device chooser needs the
 click), the phone listed as NEAR Signer, the request over the Ledger protocol in standard
