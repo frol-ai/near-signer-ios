@@ -143,8 +143,8 @@ private struct ReceivingCard: View {
                 } label: {
                     Text(isCancelling ? "Cancelling…" : "Cancel").frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
+                .sideActionButton()
+                .tint(.red)
                 .disabled(isCancelling)
             }
             .padding(24)
@@ -209,8 +209,7 @@ private struct ErrorCard: View {
                 } label: {
                     Text("OK").frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .mainActionButton()
             }
             .padding(24)
             .frame(maxWidth: 340)

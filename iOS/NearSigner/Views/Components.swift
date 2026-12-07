@@ -31,6 +31,20 @@ extension View {
         }
     }
 
+    /// A screen's main full-width button: large, with headline text, the same on every screen.
+    func mainActionButton() -> some View {
+        prominentActionStyle()
+            .controlSize(.large)
+            .font(.headline)
+    }
+
+    /// The full-width button beside or under the main one: as large, but quieter.
+    func sideActionButton() -> some View {
+        secondaryActionStyle()
+            .controlSize(.large)
+            .font(.headline)
+    }
+
     /// An action beside the main one.
     @ViewBuilder
     func secondaryActionStyle() -> some View {

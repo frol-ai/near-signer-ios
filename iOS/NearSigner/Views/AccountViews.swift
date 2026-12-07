@@ -92,12 +92,17 @@ private struct AccountDetailContent: View {
                         .multilineTextAlignment(.center)
                     HStack(spacing: 12) {
                         CopyButton(value: value)
-                            .buttonStyle(.bordered)
+                            .secondaryActionStyle()
                         ShareLink(item: value) {
                             Label("Share", systemImage: "square.and.arrow.up")
                         }
-                        .buttonStyle(.bordered)
+                        .secondaryActionStyle()
                     }
+                    // In a List row a Label's icon is drawn at list-icon size and in the tint,
+                    // while the glass button draws its text in black: the standard label, all
+                    // in the tint, keeps icon and word matched.
+                    .labelStyle(.titleAndIcon)
+                    .foregroundStyle(Color.accentColor)
                     Text(explanation)
                         .font(.footnote)
                         .foregroundStyle(.secondary)

@@ -72,9 +72,10 @@ struct ConnectIntroView: View {
                 Text(isLastPage ? "Got it" : "Next")
                     .frame(maxWidth: .infinity)
             }
-            .prominentActionStyle()
-            .controlSize(.large)
-            .padding()
+            .mainActionButton()
+            // The margins of the app's other first-run screens (welcome, new wallet).
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
         }
         .background(Color(uiColor: .systemGroupedBackground))
     }

@@ -169,6 +169,7 @@ struct ApprovalView: View {
     private var rejectButton: some View {
         RejectButton { model.resolve(request.id, approved: false) }
             .controlSize(.large)
+            .font(.headline)
     }
 
     private var approveButton: some View {
@@ -185,8 +186,7 @@ struct ApprovalView: View {
             }
             .frame(maxWidth: .infinity)
         }
-        .prominentActionStyle()
-        .controlSize(.large)
+        .mainActionButton()
         .disabled(!armed)
         // While Approve waits, a light sweeps across it, so the wait reads as on purpose.
         .overlay {

@@ -277,7 +277,7 @@ struct TokenMoveCard: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .card(padding: 20)
+        .card()
     }
 }
 
@@ -396,7 +396,7 @@ struct SwapCard: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .card(padding: 20)
+        .card()
     }
 }
 
@@ -487,7 +487,7 @@ struct DAOCard: View {
                 }
             }
         }
-        .card(padding: 20)
+        .card()
     }
 }
 

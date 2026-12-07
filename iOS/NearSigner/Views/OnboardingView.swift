@@ -101,16 +101,14 @@ struct OnboardingView: View {
                     .font(.headline)
                     .frame(maxWidth: .infinity)
             }
-            .prominentActionStyle()
-            .controlSize(.large)
+            .mainActionButton()
             .disabled(needsPasscode)
 
             NavigationLink(value: Route.restore) {
                 Text("Restore with a recovery phrase")
                     .frame(maxWidth: .infinity)
             }
-            .secondaryActionStyle()
-            .controlSize(.large)
+            .sideActionButton()
             .disabled(needsPasscode)
 
             NavigationLink(value: Route.importKey) {
@@ -462,8 +460,7 @@ struct CreateWalletView: View {
                     .font(.headline)
                     .frame(maxWidth: .infinity)
             }
-            .prominentActionStyle()
-            .controlSize(.large)
+            .mainActionButton()
             .disabled(!enabled)
             .accessibilityHint(enabled ? "" : hint ?? "")
         }

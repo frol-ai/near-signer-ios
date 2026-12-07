@@ -81,8 +81,7 @@ struct QuantumWalletView: View {
                 .font(.headline)
                 .frame(maxWidth: .infinity)
             }
-            .prominentActionStyle()
-            .controlSize(.large)
+            .mainActionButton()
             .disabled(!supported || !understandsNoPhrase || !keepsAnotherKey || creating)
             .padding(.horizontal, 24)
             .padding(.vertical, 12)

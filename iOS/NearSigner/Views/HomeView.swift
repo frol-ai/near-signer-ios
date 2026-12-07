@@ -351,16 +351,13 @@ struct ConnectionCard: View {
                     UIApplication.shared.open(url)
                 }
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+            .prominentActionStyle()
         case .disabled:
             Button("Turn On", action: enableBluetooth)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .prominentActionStyle()
         case .waiting, .simulator:
             Button("How to connect", action: showGuide)
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .secondaryActionStyle()
         default:
             EmptyView()
         }
@@ -392,9 +389,7 @@ struct ScanCard: View {
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
             }
-            .prominentActionStyle()
-            .controlSize(.large)
-            .buttonBorderShape(.capsule)
+            .mainActionButton()
             Button("How to connect", action: showGuide)
                 .font(.subheadline)
                 .frame(maxWidth: .infinity)
@@ -452,7 +447,8 @@ struct LastResultRow: View {
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
                     .font(.footnote.weight(.bold))
-                    .foregroundStyle(.secondary)
+                    // A plain gray: `.secondary` inside a button is a shade of the green tint.
+                    .foregroundStyle(Color(uiColor: .secondaryLabel))
                     .frame(width: 28, height: 28)
                     .background(Color(uiColor: .tertiarySystemFill), in: Circle())
                     // A small circle, with room around it to tap.

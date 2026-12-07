@@ -150,8 +150,7 @@ private struct ScanningView: View {
                 } label: {
                     Text("Open Settings").frame(maxWidth: .infinity)
                 }
-                .prominentActionStyle()
-                .controlSize(.large)
+                .mainActionButton()
             }
         case .undetermined:
             ContentUnavailableView {
@@ -354,7 +353,6 @@ private struct ResponseView: View {
                         // For a phone that is online: Universal Clipboard pastes it on a Mac.
                         CopyButton(value: response.text, label: "Copy code")
                             .secondaryActionStyle()
-                            .controlSize(.small)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.top, 8)
@@ -379,8 +377,7 @@ private struct ResponseView: View {
             Button(action: done) {
                 Text("Done").frame(maxWidth: .infinity)
             }
-            .prominentActionStyle()
-            .controlSize(.large)
+            .mainActionButton()
             .padding()
         }
     }
