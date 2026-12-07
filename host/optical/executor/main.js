@@ -183,6 +183,9 @@ const STYLE = `<style>
   .choice input { flex: none; appearance: none; width: 20px; height: 20px; margin: 1px 0 0; padding: 0; border-radius: 50%; border: 2px solid var(--faint); cursor: pointer; transition: border 0.3s var(--spring); }
   .choice input:checked { border: 6px solid var(--accent); }
   .choice-text { flex: 1; min-width: 0; }
+  .account-choice .account-name { display: block; font-size: 13.5px; line-height: 1.35; }
+  .account-choice:has(input:checked) { background: rgba(52, 199, 150, 0.08); }
+  #list { max-height: 228px; overflow-y: auto; }
   .choice-title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-weight: 600; }
   .choice-line { display: block; margin-top: 2px; color: var(--muted); font-size: 13px; line-height: 1.4; }
   .tag { font-size: 11px; font-weight: 600; line-height: 1; padding: 3px 7px; border-radius: 999px; background: rgba(52, 199, 150, 0.16); color: var(--accent); white-space: nowrap; }
@@ -230,19 +233,66 @@ function header(title, subtitle = "") {
     return `<div class="header"><h2 class="title">${escapeHtml(title)}</h2>${subtitle ? `<p class="subtitle">${subtitle}</p>` : ""}</div>`;
 }
 
-/// "Step 1 of 3" and Cancel, over three bars: `bars` says each bar's state, "on", "now" (the step
-/// the person is on, breathing) or "".
-function topbar(label, bars) {
+// MARK: - The steps
+
+/// Where the person is in what the app asked for, counted across every screen of it: a
+/// connection, a sign-in with a message, a batch of transactions. A choice made on this screen is
+/// one step; each request to the phone is two, its code (scanned and approved on the phone) and
+/// the phone's answer. `at` is the step on the screen, 1-based; past `total` once the last step is
+/// done. `total` is 0 outside a flow. An account that turns out to need activating adds its steps
+/// on the way (`addSteps`).
+const flow = { total: 0, at: 0 };
+
+/// Runs `body` as a flow of `total` steps, or as part of the flow already running (a batch's
+/// transactions).
+async function inFlow(total, body) {
+    if (flow.total > 0) return body();
+    flow.total = total;
+    flow.at = 1;
+    try {
+        return await body();
+    } finally {
+        flow.total = 0;
+        flow.at = 0;
+    }
+}
+
+function addSteps(count) {
+    if (flow.total > 0) flow.total += count;
+}
+
+function stepDone(count = 1) {
+    if (flow.total > 0) flow.at += count;
+}
+
+/// "Step 2 of 4" for the step `offset` after the current one.
+function stepLabel(offset = 0) {
+    return `Step ${Math.min(flow.at + offset, flow.total)} of ${flow.total}`;
+}
+
+/// One bar per step: done ("on"), the current one ("now", breathing), or to come (""). A long
+/// batch keeps the words only: a bar per step would be a dash.
+function stepBars(offset = 0) {
+    const current = flow.at + offset;
+    return Array.from({ length: flow.total }, (_, i) => (i + 1 < current ? "on" : i + 1 === current ? "now" : ""));
+}
+
+/// The step and Cancel, over the bars. `cancel: false` keeps the line's height for a screen
+/// that can't be cancelled (the network is busy). Outside a flow, the wallet's name.
+function topbar({ offset = 0, cancel = true } = {}) {
+    const inside = flow.total > 0;
+    const bars = inside && flow.total <= 12 ? stepBars(offset) : [];
     return `
-        <div class="topbar"><span class="step" id="step">${escapeHtml(label)}</span><button class="pill" id="cancel" type="button">Cancel</button></div>
+        <div class="topbar"><span class="step" id="step">${inside ? stepLabel(offset) : "NEAR Signer"}</span><button class="pill" id="cancel" type="button"${cancel ? "" : ' style="visibility:hidden" tabindex="-1" aria-hidden="true"'}>Cancel</button></div>
         <div class="bars" id="bars" aria-hidden="true">${bars.map((state) => `<i class="${state}"></i>`).join("")}</div>`;
 }
 
-/// Something is happening that the person can't influence: say what, with dots that breathe.
+/// Something is happening that the person can't influence: say what, with dots that breathe,
+/// under the step it belongs to.
 async function showLoading(title, hint = "") {
     await window.selector.ui.showIframe();
     showScreen(
-        `<div class="wait"><div class="dots" aria-hidden="true"><i></i><i></i><i></i></div>${header(title, escapeHtml(hint))}</div>`,
+        `${flow.total > 0 ? topbar({ cancel: false }) : ""}<div class="wait"><div class="dots" aria-hidden="true"><i></i><i></i><i></i></div>${header(title, escapeHtml(hint))}</div>`,
     );
 }
 
@@ -253,14 +303,18 @@ const CROSS = `<svg width="40" height="40" viewBox="0 0 24 24" fill="none" strok
 const SUCCESS_MS = 1300;
 
 /// The end of a request that went through: a check that draws itself, a line that says what
-/// happened, then near-connect's window closes by itself.
+/// happened, then near-connect's window closes by itself, or the flow's next step comes up.
 async function showSuccess(title, line = "") {
     await window.selector.ui.showIframe();
+    const next =
+        flow.total > 0 && flow.at <= flow.total
+            ? `Next: ${stepLabel().toLowerCase()}.`
+            : "This window closes by itself.";
     showScreen(`
         <div class="result" role="status">
             <div class="badge ok">${CHECK}</div>
             ${header(title, escapeHtml(line))}
-            <p class="muted" style="margin-top:14px">This window closes by itself.</p>
+            <p class="muted" style="margin-top:14px">${next}</p>
         </div>`);
     await new Promise((resolve) => setTimeout(resolve, SUCCESS_MS));
 }
@@ -333,14 +387,21 @@ function phoneVerdict(status, keyType) {
 /// (receiver, app), shown on its own line in monospace so a 64-character implicit id wraps
 /// instead of running off the screen. Bluetooth is not offered here: a person who wants it
 /// chooses near-connect's Ledger wallet, which the phone also answers.
+/// The request takes two steps of the flow (a request on its own is a flow of two): the code,
+/// which the phone scans and the person approves there (this side can't see which, as the codes
+/// go one way), then the phone's answer.
 async function requestFromPhone(request) {
     await window.selector.ui.showIframe();
-    return (await requestOverCamera(request)).result;
+    return inFlow(2, async () => {
+        const { result } = await requestOverCamera(request);
+        stepDone(2);
+        return result;
+    });
 }
 
-/// The request screen's step: the phone scans (1) and the person approves there (2). This side
-/// can't see which, as the codes go one way, so both are one step here.
-const STEPS_ON_THE_PHONE = "Steps 1 and 2 of 3";
+/// The marks of the code screen's two lines: scan, then approve.
+const ICON_SCAN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M4 9V5h4M16 5h4v4M20 15v4h-4M8 19H4v-4"/></svg>`;
+const ICON_APPROVE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
 
 /// A phone held up with its screen to the computer, a code on it and a line that reads it.
 const PHONE_FACING = `<svg width="120" height="150" viewBox="0 0 120 150" fill="none" aria-hidden="true">
@@ -397,14 +458,14 @@ async function requestOverCamera({ kind, path, keyType, payload = new Uint8Array
             .map((item, i) => `<span class="nobreak">${item}${i === others.length - 1 ? "." : ""}</span>`)
             .join(" or ");
         const $ = showScreen(`
-            ${topbar(STEPS_ON_THE_PHONE, ["on", "now", ""])}
+            ${topbar()}
             <div id="show">
                 ${header(title, `${escapeHtml(detail)}${account ? `<span class="account-id">${escapeHtml(account)}</span>` : ""}`)}
                 <div class="code-wrap"><div class="code-card" id="card"><canvas id="code" width="800" height="800"></canvas></div></div>
                 <p class="progress" id="counter"></p>
                 <ol class="steps">
-                    <li><span class="n">1</span><span>Scan this code with <b>NEAR Signer</b> on your phone.</span></li>
-                    <li><span class="n">2</span><span>Check the details there, then approve.</span></li>
+                    <li><span class="n">${ICON_SCAN}</span><span>Scan this code with <b>NEAR Signer</b> on your phone.</span></li>
+                    <li><span class="n">${ICON_APPROVE}</span><span>Check the details there, then approve.</span></li>
                 </ol>
                 <div class="spacer"></div>
                 <button class="btn" id="continue" type="button">I approved it on my phone</button>
@@ -433,8 +494,10 @@ async function requestOverCamera({ kind, path, keyType, payload = new Uint8Array
             void element.offsetWidth;
             element.classList.add(back ? "slide-back" : "slide-in");
         };
-        const setStep = (label, bars) => {
-            $("step").textContent = label;
+        // The answer is the step after the code's.
+        const setStep = (offset) => {
+            $("step").textContent = stepLabel(offset);
+            const bars = stepBars(offset);
             [...$("bars").children].forEach((bar, i) => (bar.className = bars[i]));
         };
         const canvas = $("code");
@@ -535,7 +598,7 @@ async function requestOverCamera({ kind, path, keyType, payload = new Uint8Array
             $("show").hidden = true;
             $("answer").hidden = false;
             $("back").hidden = false;
-            setStep("Step 3 of 3", ["on", "on", "now"]);
+            setStep(1);
             slide($("answer"));
             clearInterval(timer);
             timer = null;
@@ -546,7 +609,7 @@ async function requestOverCamera({ kind, path, keyType, payload = new Uint8Array
             $("back").hidden = true;
             $("show").hidden = false;
             $("error").textContent = "";
-            setStep(STEPS_ON_THE_PHONE, ["on", "now", ""]);
+            setStep(0);
             slide($("show"), true);
             start();
         };
@@ -823,7 +886,7 @@ async function sendTransaction(network, signedTransaction) {
     });
 }
 
-/// Named accounts that list the key (FastNEAR's index); empty when the lookup fails. The chain
+/// Named accounts that list the key (FastNEAR's index), and whether the index answered at all. The chain
 /// lists an ML-DSA-65 key by its handle, so that is asked too when the full key gives nothing.
 async function accountsForKey(network, publicKey) {
     const keys = [publicKey];
@@ -831,16 +894,18 @@ async function accountsForKey(network, publicKey) {
         keys.push(`ml-dsa-65-hash:${base58Encode(mlDsa65Handle(publicKeyBytes(publicKey).subarray(1)))}`);
     }
     const found = new Set();
+    let answered = false;
     for (const key of keys) {
         try {
             const response = await fetch(`${ACCOUNT_APIS[network] ?? ACCOUNT_APIS.mainnet}/v0/public_key/${key}`);
             if (!response.ok) continue;
             for (const id of (await response.json()).account_ids ?? []) found.add(id);
+            answered = true;
         } catch {
             // The index is down, or refuses the key: the next form, or none.
         }
     }
-    return [...found];
+    return { ids: [...found], answered };
 }
 
 /// What the chain says of a universal account: `missing` (never funded: it does not exist),
@@ -1013,9 +1078,8 @@ async function promptForConnection(currentPath, currentKeyType) {
                 </span>
             </label>`;
         const $ = showScreen(`
-            <div class="topbar"><span class="step">NEAR Signer</span><button class="pill" id="cancel" type="button">Cancel</button></div>
-            <div style="height:12px"></div>
-            ${header("Connect your phone", "Your phone keeps the keys. Next, it shares your account's address with this site, once you approve.")}
+            ${topbar()}
+            ${header("Connect your phone", "Your phone keeps the keys. Choose the kind of account, then your phone shares its address with this site.")}
             <p class="field-label" id="type-label">Which account?</p>
             <div class="choices" role="radiogroup" aria-labelledby="type-label">
                 ${ACCOUNT_TYPES.map(choice).join("")}
@@ -1044,46 +1108,105 @@ async function promptForConnection(currentPath, currentKeyType) {
     });
 }
 
-/// `ownAccountId` is the account the key stands for on its own: the implicit account of an
-/// ed25519 key, the universal account of an ML-DSA-65 key.
-async function promptForAccount(network, publicKey, ownAccountId, named) {
+/// The account to connect, one step of the flow. The accounts the index lists for the key, and
+/// the key's own account (the implicit account of an ed25519 key, the universal account of an
+/// ML-DSA-65 key), which always exists as an address: the first is chosen already, and Continue
+/// says which account it connects. Typing an account in is the way out when the list is not the
+/// one wanted: folded away under the list, and open when the index didn't answer (`lookedUp`
+/// false), as the list may then be missing accounts.
+async function promptForAccount(network, publicKey, ownAccountId, named, lookedUp = true) {
+    await window.selector.ui.showIframe();
     return new Promise((resolve, reject) => {
-        const row = (id, note) =>
-            `<button class="account" type="button" data-account="${escapeHtml(id)}"><span class="account-name">${escapeHtml(id)}${note ? `<span class="account-note">${note}</span>` : ""}</span><span class="chevron">›</span></button>`;
-        const ownNote = isUniversalAccountId(ownAccountId)
-            ? "Quantum-safe account of this key"
-            : "Implicit account of this key";
+        const ids = [...named, ownAccountId];
+        const row = (id, i) => {
+            const note =
+                id === ownAccountId
+                    ? isUniversalAccountId(id)
+                        ? "Quantum-safe account of this key"
+                        : "Implicit account of this key"
+                    : "";
+            return `
+            <label class="choice account account-choice" for="account-${i}" data-account="${escapeHtml(id)}">
+                <input type="radio" name="account" id="account-${i}" value="${escapeHtml(id)}"${i === 0 ? " checked" : ""}>
+                <span class="choice-text"><span class="account-name">${escapeHtml(id)}</span>${note ? `<span class="choice-line account-note">${note}</span>` : ""}</span>
+            </label>`;
+        };
+        const subtitle =
+            ids.length > 1
+                ? `Your phone's key opens ${ids.length} accounts on ${escapeHtml(network)}. Pick the one to use here.`
+                : `Your phone's key opens this account on ${escapeHtml(network)}.`;
         const $ = showScreen(`
-            ${header("Choose an account", `Accounts on ${escapeHtml(network)} that hold the phone's key <span class="muted" title="${escapeHtml(publicKey)}">${escapeHtml(shortKey(publicKey))}</span>`)}
-            <div class="list" id="list">
-                ${named.map((id) => row(id)).join("")}
-                ${row(ownAccountId, ownNote)}
+            ${topbar()}
+            ${header(ids.length > 1 ? "Choose your account" : "Your account", subtitle)}
+            <div class="choices" id="list" role="radiogroup" aria-label="Accounts" style="margin-top:14px">
+                ${ids.map(row).join("")}
             </div>
-            <details${named.length === 0 ? " open" : ""}>
-                <summary>Use another account</summary>
-                <label class="field-label" for="manual">An account that has this key as a full-access key</label>
+            ${lookedUp ? "" : `<p class="muted" style="margin:10px 0 0">Your other accounts couldn't be loaded. If yours isn't listed, enter it below.</p>`}
+            <details id="other"${lookedUp ? "" : " open"}>
+                <summary>${lookedUp ? "My account isn't listed" : "Enter an account"}</summary>
+                <label class="field-label" for="manual">An account that has your phone's key as a full-access key</label>
                 <input id="manual" placeholder="${network === "testnet" ? "name.testnet" : "name.near"}" autocomplete="off" spellcheck="false">
-                <button class="btn" id="use" type="button">Use this account</button>
             </details>
             <p class="error" id="error" aria-live="polite"></p>
-            <button class="btn-text" id="cancel" type="button">Cancel</button>
+            <div class="spacer"></div>
+            <button class="btn" id="use" type="button"></button>
+            <p class="muted" style="margin:8px 0 0;text-align:center" title="${escapeHtml(publicKey)}">Phone key ${escapeHtml(shortKey(publicKey))}</p>
         `);
-        for (const button of document.querySelectorAll("button.account")) {
-            button.addEventListener("click", () => resolve(button.dataset.account));
-        }
-        $("use").addEventListener("click", async () => {
-            const accountId = $("manual").value.trim();
-            if (!accountId) return;
+        const short = (id) => (id.length > 22 ? `${id.slice(0, 8)}…${id.slice(-6)}` : id);
+        const typed = () => ($("other").open ? $("manual").value.trim() : "");
+        const chosen = () => typed() || document.querySelector('input[name="account"]:checked')?.value;
+        // Continue names the account it connects: a typed one wins over the list.
+        const sync = () => {
+            const id = chosen();
+            $("use").textContent = id ? `Continue as ${short(id)}` : "Continue";
+            $("use").disabled = !id;
+        };
+        sync();
+        $("list").addEventListener("change", () => {
+            $("other").open = false;
             $("error").textContent = "";
+            sync();
+        });
+        // Folded away again, the list's choice counts again.
+        $("other").addEventListener("toggle", () => {
+            if ($("other").open) $("manual").focus();
+            else if (listed && !document.querySelector('input[name="account"]:checked')) listed.checked = true;
+            sync();
+        });
+        // A typed account replaces the list's choice, which comes back when the field is cleared.
+        let listed = document.querySelector('input[name="account"]:checked');
+        $("manual").addEventListener("input", () => {
+            $("error").textContent = "";
+            const checked = document.querySelector('input[name="account"]:checked');
+            if (checked) listed = checked;
+            if (typed()) {
+                if (checked) checked.checked = false;
+            } else if (listed) {
+                listed.checked = true;
+            }
+            sync();
+        });
+        $("manual").addEventListener("keydown", (event) => {
+            if (event.key === "Enter") $("use").click();
+        });
+        $("use").addEventListener("click", async () => {
+            const accountId = typed();
+            if (!accountId) {
+                resolve(chosen());
+                return;
+            }
+            $("error").textContent = "";
+            $("use").disabled = true;
             try {
                 if (!(await hasFullAccessKey(network, accountId, publicKey))) {
-                    throw new Error("That key is not a full-access key of this account.");
+                    throw new Error("Your phone's key isn't a full-access key of this account.");
                 }
                 resolve(accountId);
             } catch (error) {
                 $("error").textContent = /does not exist/.test(error.message)
-                    ? `${accountId} doesn't have this key, or doesn't exist on ${network}. Add the key to the account as a full-access key first, or choose another account.`
+                    ? `${accountId} doesn't have your phone's key, or doesn't exist on ${network}. Add the key to the account as a full-access key first, or choose another account.`
                     : error.message;
+                $("use").disabled = false;
             }
         });
         $("cancel").addEventListener("click", () => reject(new Error("User cancelled")));
@@ -1097,13 +1220,18 @@ async function promptForDeposit(network, accountId) {
     await window.selector.ui.showIframe();
     return new Promise((resolve, reject) => {
         const $ = showScreen(`
-            ${header("Fund the account first", "A quantum-safe account is created by its first deposit. Its first transaction then activates it with the phone's key.")}
-            <label class="field-label" for="account">Send NEAR to this account on ${escapeHtml(network)} from any wallet or exchange (0.1 NEAR covers its storage), then check again:</label>
-            <textarea id="account" class="copyable" rows="2" readonly aria-label="The account id">${escapeHtml(accountId)}</textarea>
-            <button class="btn" id="copy" type="button">Copy the account id</button>
-            <button class="btn" id="check" type="button">I've sent it, check again</button>
+            ${topbar()}
+            ${header("Fund the account first", "A quantum-safe account is created by its first deposit. Its first transaction then activates it with your phone's key.")}
+            <ol class="steps">
+                <li><span class="n">1</span><span><b>Copy</b> the account's address below.</span></li>
+                <li><span class="n">2</span><span><b>Send NEAR</b> to it on ${escapeHtml(network)} from any wallet or exchange. 0.1 NEAR covers its storage.</span></li>
+                <li><span class="n">3</span><span>Come back and press <b>I've sent it</b>.</span></li>
+            </ol>
+            <textarea id="account" class="copyable" rows="2" readonly aria-label="The account's address" style="margin-top:14px">${escapeHtml(accountId)}</textarea>
+            <button class="btn quiet" id="copy" type="button">Copy the address</button>
             <p class="error" id="error" aria-live="polite"></p>
-            <button class="btn-text" id="cancel" type="button">Cancel</button>
+            <div class="spacer"></div>
+            <button class="btn" id="check" type="button">I've sent it</button>
         `);
         $("copy").addEventListener("click", async () => {
             $("account").select();
@@ -1158,6 +1286,7 @@ class NearSignerQRWallet {
     async connect(params) {
         const network = params?.network || "mainnet";
         const { path, keyType } = await promptForConnection(await this.getDerivationPath(), await this.getKeyType());
+        stepDone();
         const keyBytes = await requestFromPhone({
             kind: "publicKey",
             path,
@@ -1179,9 +1308,11 @@ class NearSignerQRWallet {
             );
         }
         const ownAccountId = accountIdForPublicKey(publicKey);
-        await showLoading("Looking up accounts…", `Accounts on ${network} that hold this key`);
-        const named = (await accountsForKey(network, publicKey)).filter((id) => id !== ownAccountId);
-        const accountId = await promptForAccount(network, publicKey, ownAccountId, named);
+        await showLoading("Finding your accounts…", `Accounts on ${network} that your phone's key opens`);
+        const { ids, answered } = await accountsForKey(network, publicKey);
+        const named = ids.filter((id) => id !== ownAccountId);
+        const accountId = await promptForAccount(network, publicKey, ownAccountId, named, answered);
+        stepDone();
         const accounts = [{ accountId, publicKey }];
         await window.selector.storage.set(STORAGE_ACCOUNTS, JSON.stringify(accounts));
         await window.selector.storage.set(STORAGE_PATH, path);
@@ -1272,12 +1403,17 @@ class NearSignerQRWallet {
             await waitForAccessKey(network, account.accountId, account.publicKey);
             return;
         }
+        // A deposit to wait for is a step of its own; the activation that follows, two more.
+        const unfunded = state.state === "missing";
+        if (unfunded) addSteps(1);
         while (state.state === "missing") {
             await promptForDeposit(network, account.accountId);
             await showLoading("Checking the account…");
             state = await universalAccountState(network, account.accountId);
         }
+        if (unfunded) stepDone();
         if (state.state !== "uninitialized") return;
+        addSteps(2);
         const block = await rpc(network, "block", { finality: "final" });
         const transaction = buildTransaction({
             signerId: account.accountId,
@@ -1303,11 +1439,16 @@ class NearSignerQRWallet {
         await waitForAccessKey(network, account.accountId, account.publicKey);
     }
 
+    /// Each method runs as one flow: its steps are counted across all its screens (`inFlow`).
+    /// A connection is the account type, the phone's address (two steps) and the account; the
+    /// app's key, when it asks for one, two more.
     async signIn(params) {
         try {
-            const { accounts } = await this.connect(params);
-            await showSuccess("Connected", accounts[0].accountId);
-            return accounts;
+            return await inFlow(params?.addFunctionCallKey ? 6 : 4, async () => {
+                const { accounts } = await this.connect(params);
+                await showSuccess("Connected", accounts[0].accountId);
+                return accounts;
+            });
         } finally {
             window.selector.ui.hideIframe();
         }
@@ -1315,27 +1456,33 @@ class NearSignerQRWallet {
 
     async signInAndSignMessage(params) {
         try {
-            const { accounts, path } = await this.connect(params);
-            const { message, recipient, nonce } = params.messageParams;
-            const payload = nep413Payload({ message, recipient: recipient || "", nonce: nonce || new Uint8Array(32) });
-            const signature = await this.signBytes(
-                "nep413",
-                payload,
-                path,
-                accounts[0].publicKey,
-                "Sign in",
-                "The app's sign-in message, for",
-                recipient || "the app",
-            );
-            await showSuccess("Signed in", accounts[0].accountId);
-            return accounts.map((account) => ({
-                ...account,
-                signedMessage: {
-                    accountId: account.accountId,
-                    publicKey: account.publicKey,
-                    signature: bytesToBase64(signature),
-                },
-            }));
+            return await inFlow(params?.addFunctionCallKey ? 8 : 6, async () => {
+                const { accounts, path } = await this.connect(params);
+                const { message, recipient, nonce } = params.messageParams;
+                const payload = nep413Payload({
+                    message,
+                    recipient: recipient || "",
+                    nonce: nonce || new Uint8Array(32),
+                });
+                const signature = await this.signBytes(
+                    "nep413",
+                    payload,
+                    path,
+                    accounts[0].publicKey,
+                    "Sign in",
+                    "The app's sign-in message, for",
+                    recipient || "the app",
+                );
+                await showSuccess("Signed in", accounts[0].accountId);
+                return accounts.map((account) => ({
+                    ...account,
+                    signedMessage: {
+                        accountId: account.accountId,
+                        publicKey: account.publicKey,
+                        signature: bytesToBase64(signature),
+                    },
+                }));
+            });
         } finally {
             window.selector.ui.hideIframe();
         }
@@ -1351,107 +1498,129 @@ class NearSignerQRWallet {
     async signAndSendTransaction(params) {
         const [account] = await this.ensureAccounts();
         const network = params.network || "mainnet";
-        const path = await this.getDerivationPath();
-        let { nonce, blockHash } = params;
-        if (nonce == null || blockHash == null) {
-            await this.ensureActivated(network, account, path);
-            await showLoading("Preparing the transaction…");
-            const { accessKey, block } = await accessKeyAndBlock(network, account.accountId, account.publicKey);
-            nonce ??= BigInt(accessKey.nonce) + 1n;
-            blockHash ??= block.header.hash;
-        }
-        const transaction = buildTransaction({
-            signerId: account.accountId,
-            publicKey: account.publicKey,
-            nonce,
-            receiverId: params.receiverId,
-            blockHash,
-            actions: params.actions,
-        });
         try {
-            const signature = await this.signBytes(
-                "transaction",
-                transaction,
-                path,
-                account.publicKey,
-                "Sign the transaction",
-                "To",
-                params.receiverId,
-            );
-            await showLoading("Sending the transaction…", "Usually a few seconds");
-            const outcome = await sendTransaction(network, withSignature(transaction, signature));
-            if (!outcomeFailure(outcome, network)) await showSuccess("Sent", `To ${params.receiverId}`);
-            return outcome;
+            return await inFlow(2, async () => {
+                const path = await this.getDerivationPath();
+                await this.ensureActivated(network, account, path);
+                await showLoading("Preparing the transaction…");
+                const { accessKey, block } = await accessKeyAndBlock(network, account.accountId, account.publicKey);
+                return this.signAndSend(network, account, path, {
+                    receiverId: params.receiverId,
+                    actions: params.actions,
+                    nonce: BigInt(accessKey.nonce) + 1n,
+                    blockHash: block.header.hash,
+                });
+            });
         } finally {
             window.selector.ui.hideIframe();
         }
     }
 
+    /// A batch: two steps per transaction, one flow. Each is sent before the next is shown, and
+    /// a success says which step is next.
     async signAndSendTransactions(params) {
         const [account] = await this.ensureAccounts();
         const network = params.network || "mainnet";
         try {
-            await this.ensureActivated(network, account, await this.getDerivationPath());
-        } catch (error) {
+            return await inFlow(2 * params.transactions.length, async () => {
+                const path = await this.getDerivationPath();
+                await this.ensureActivated(network, account, path);
+                await showLoading("Preparing the transactions…");
+                const { accessKey, block } = await accessKeyAndBlock(network, account.accountId, account.publicKey);
+                let nonce = BigInt(accessKey.nonce);
+                const results = [];
+                for (const [i, transaction] of params.transactions.entries()) {
+                    nonce += 1n;
+                    results.push(
+                        await this.signAndSend(
+                            network,
+                            account,
+                            path,
+                            {
+                                receiverId: transaction.receiverId,
+                                actions: transaction.actions,
+                                nonce,
+                                blockHash: block.header.hash,
+                            },
+                            params.transactions.length > 1
+                                ? `Transaction ${i + 1} of ${params.transactions.length}`
+                                : "",
+                        ),
+                    );
+                }
+                return results;
+            });
+        } finally {
             window.selector.ui.hideIframe();
-            throw error;
         }
-        const { accessKey, block } = await accessKeyAndBlock(network, account.accountId, account.publicKey);
-        let nonce = BigInt(accessKey.nonce);
-        const results = [];
-        for (const transaction of params.transactions) {
-            nonce += 1n;
-            results.push(
-                await this.signAndSendTransaction({
-                    network,
-                    receiverId: transaction.receiverId,
-                    actions: transaction.actions,
-                    nonce,
-                    blockHash: block.header.hash,
-                }),
-            );
-        }
-        return results;
+    }
+
+    /// One transaction: signed on the phone, sent, and its outcome returned.
+    async signAndSend(network, account, path, { receiverId, actions, nonce, blockHash }, label = "") {
+        const transaction = buildTransaction({
+            signerId: account.accountId,
+            publicKey: account.publicKey,
+            nonce,
+            receiverId,
+            blockHash,
+            actions,
+        });
+        const signature = await this.signBytes(
+            "transaction",
+            transaction,
+            path,
+            account.publicKey,
+            label ? `Sign the transaction (${label.replace("Transaction ", "")})` : "Sign the transaction",
+            "To",
+            receiverId,
+        );
+        await showLoading("Sending the transaction…", "Usually a few seconds");
+        const outcome = await sendTransaction(network, withSignature(transaction, signature));
+        if (!outcomeFailure(outcome, network)) await showSuccess(label ? `${label} sent` : "Sent", `To ${receiverId}`);
+        return outcome;
     }
 
     async signDelegateActions(params) {
         const [account] = await this.ensureAccounts();
         const network = params.network || "mainnet";
-        const path = await this.getDerivationPath();
-        const signedDelegateActions = [];
+        const count = params.delegateActions.length;
         try {
-            // A relayer's transaction carries the delegate action, but the account's key must
-            // be on the chain for it: an uninitialized universal account activates first.
-            await this.ensureActivated(network, account, path);
-            const { accessKey, block } = await accessKeyAndBlock(network, account.accountId, account.publicKey);
-            let nonce = BigInt(accessKey.nonce);
-            const maxBlockHeight = BigInt(block.header.height) + MAX_BLOCK_HEIGHT_INCREMENT;
-            for (const { receiverId, actions } of params.delegateActions) {
-                nonce += 1n;
-                const delegate = buildDelegateAction({
-                    senderId: account.accountId,
-                    receiverId,
-                    actions,
-                    nonce,
-                    maxBlockHeight,
-                    publicKey: account.publicKey,
-                });
-                const signature = await this.signBytes(
-                    "nep366",
-                    delegate,
-                    path,
-                    account.publicKey,
-                    "Sign the transaction",
-                    "Relayed by the app, which pays the fee. To",
-                    receiverId,
-                );
-                signedDelegateActions.push(bytesToBase64(withSignature(delegate, signature)));
-            }
-            await showSuccess("Signed", "The app sends it on for you.");
+            return await inFlow(2 * count, async () => {
+                const path = await this.getDerivationPath();
+                // A relayer's transaction carries the delegate action, but the account's key must
+                // be on the chain for it: an uninitialized universal account activates first.
+                await this.ensureActivated(network, account, path);
+                const { accessKey, block } = await accessKeyAndBlock(network, account.accountId, account.publicKey);
+                let nonce = BigInt(accessKey.nonce);
+                const maxBlockHeight = BigInt(block.header.height) + MAX_BLOCK_HEIGHT_INCREMENT;
+                const signedDelegateActions = [];
+                for (const [i, { receiverId, actions }] of params.delegateActions.entries()) {
+                    nonce += 1n;
+                    const delegate = buildDelegateAction({
+                        senderId: account.accountId,
+                        receiverId,
+                        actions,
+                        nonce,
+                        maxBlockHeight,
+                        publicKey: account.publicKey,
+                    });
+                    const signature = await this.signBytes(
+                        "nep366",
+                        delegate,
+                        path,
+                        account.publicKey,
+                        count > 1 ? `Sign the transaction (${i + 1} of ${count})` : "Sign the transaction",
+                        "Relayed by the app, which pays the fee. To",
+                        receiverId,
+                    );
+                    signedDelegateActions.push(bytesToBase64(withSignature(delegate, signature)));
+                }
+                await showSuccess("Signed", "The app sends it on for you.");
+                return { signedDelegateActions };
+            });
         } finally {
             window.selector.ui.hideIframe();
         }
-        return { signedDelegateActions };
     }
 
     async signMessage(params) {
@@ -1464,17 +1633,23 @@ class NearSignerQRWallet {
             callbackUrl: params.callbackUrl,
         });
         try {
-            const signature = await this.signBytes(
-                "nep413",
-                payload,
-                path,
-                account.publicKey,
-                "Sign the message",
-                "For",
-                params.recipient || "the app",
-            );
-            await showSuccess("Signed", `The app has your signature as ${account.accountId}.`);
-            return { accountId: account.accountId, publicKey: account.publicKey, signature: bytesToBase64(signature) };
+            return await inFlow(2, async () => {
+                const signature = await this.signBytes(
+                    "nep413",
+                    payload,
+                    path,
+                    account.publicKey,
+                    "Sign the message",
+                    "For",
+                    params.recipient || "the app",
+                );
+                await showSuccess("Signed", `The app has your signature as ${account.accountId}.`);
+                return {
+                    accountId: account.accountId,
+                    publicKey: account.publicKey,
+                    signature: bytesToBase64(signature),
+                };
+            });
         } finally {
             window.selector.ui.hideIframe();
         }

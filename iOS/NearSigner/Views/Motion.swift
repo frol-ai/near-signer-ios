@@ -1,7 +1,7 @@
 import SwiftUI
 
 // The app's motion, shared by the camera transfer's screens: one spring for things that move, a
-// step label that says where the person is (the computer shows the same steps), a viewfinder
+// stage label that says where the person is in the phone's part of a request, a viewfinder
 // that closes in on a code once it is reading it, and a badge for how a request ended. Under
 // Reduce Motion everything still changes, without moving: springs become short fades.
 
@@ -16,11 +16,18 @@ func withSignerAnimation(_ reduceMotion: Bool, _ body: () -> Void) {
     withAnimation(reduceMotion ? .easeInOut(duration: 0.15) : .signer, body)
 }
 
-/// "Step 1 of 3", in a capsule: the camera transfer has three steps on both sides, scan,
-/// approve, and show the answer.
+/// The phone's part of a request, in a capsule: scan, approve, show the answer, with dots for
+/// where the person is. Named rather than numbered: the computer counts the steps of its whole
+/// flow (a sign-in with a message is six), so a "Step 1 of 3" here would contradict it.
 struct StepLabel: View {
     let step: Int
     var total = 3
+
+    private static let names = ["Scan the code", "Approve", "Show the computer"]
+
+    private var name: String {
+        Self.names.indices.contains(step - 1) ? Self.names[step - 1] : "Step \(step) of \(total)"
+    }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -29,16 +36,16 @@ struct StepLabel: View {
                     .fill(index <= step ? Color.accentColor : Color.secondary.opacity(0.3))
                     .frame(width: index == step ? 18 : 6, height: 6)
             }
-            Text("Step \(step) of \(total)")
-                .font(.footnote.weight(.semibold).monospacedDigit())
-                .contentTransition(.numericText())
+            Text(name)
+                .font(.footnote.weight(.semibold))
+                .contentTransition(.interpolate)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .background(.regularMaterial, in: Capsule())
         .animation(.signer, value: step)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Step \(step) of \(total)")
+        .accessibilityLabel(name)
     }
 }
 

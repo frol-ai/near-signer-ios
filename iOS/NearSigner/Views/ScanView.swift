@@ -215,8 +215,8 @@ private struct ProcessingView: View {
     }
 }
 
-/// The answer: one QR code, and the same text in groups of five for typing. Step 3 of the
-/// transfer, as the computer says too; a request the person declined gets a calm word first,
+/// The answer: one QR code, and the same text in groups of five for typing. The last stage of
+/// the phone's part; a request the person declined gets a calm word first,
 /// and its code lets the computer close its window.
 private struct ResponseView: View {
     let response: OpticalResponse

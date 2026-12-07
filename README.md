@@ -785,16 +785,24 @@ contract on `helper.trezu.near` ([near-account-sponsor](https://github.com/NEAR-
 `create_universal_account` with the account's key-only state init, signed with a public
 function-call key that can call only that method, 30 TGas (about 10 burnt), no deposit. When the
 sponsor can't (testnet, its rate limit, a network error), one that does not
-exist yet asks for its first deposit (the id to copy, then "I've sent it, check again"); one funded
+exist yet asks for its first deposit (the address to copy, then "I've sent it"); one funded
 but not activated gets one more request from the phone, "Activate the account" (signer and
 receiver the account, one key-only `UniversalStateInit`, nonce `bootstrap_nonce + 1`). The app's
 request follows once the key is on the chain. The executor trusts ML-DSA-65 signatures (WebCrypto has none); the
 network verifies them. The executor offers no Bluetooth: a person who wants it chooses
 near-connect's Ledger wallet. Its screens fit the 417 × 556 pixels near-connect gives a sandboxed
-wallet on a computer (and its bottom sheet on a phone): steps 1 and 2 are the codes with "Scan
-this code with NEAR Signer" and "Check the details there, then approve", step 3 the phone's
-answer; a request that went through ends on a check mark before the window closes, and one the
-phone refused on what happened in plain words and Close. The manifest's `permissions` need
+wallet on a computer (and its bottom sheet on a phone). Each call is one flow, its steps counted
+across all its screens ("Step 2 of 4", over one bar per step): a choice on the computer is one
+step, and each request to the phone two, its codes ("Scan this code with NEAR Signer", "Check the
+details there, then approve") and the phone's answer. Sign-in is four: the account type, the two
+of the address, and the account; a sign-in with a message six; a batch of transactions or
+delegate actions two per item; an account that needs a deposit or an activation adds its steps
+when that turns out. The account screen lists the accounts FastNEAR's index gives for the key and
+the key's own account, the first one chosen, and its button names the account it connects
+("Continue as …"); typing an account in is folded away under "My account isn't listed", and open
+with a note when the index can't be reached. A request that went through ends on a check mark,
+then the next step or the window closing, and one the phone refused on what happened in plain
+words and Close. The manifest's `permissions` need
 `storage` and `allowsOpen`. With the patch in `host/patches/`, near-cli-rs itself
 gains `sign-with-near-signer-qr` (and `use-near-signer-qr` for the faucet-sponsored account
 creation), which shows the codes and takes the typed or pasted answer in place of a Ledger.
