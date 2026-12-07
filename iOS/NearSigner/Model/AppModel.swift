@@ -35,6 +35,8 @@ final class AppModel {
 
     // Approval
     var pendingRequest: ApprovalRequest?
+    /// When the pending request is rejected by itself (`approvalTimeout` after it was shown).
+    private(set) var pendingDeadline: Date?
     /// A large request that is still arriving (shown with progress and a Cancel button).
     private(set) var receiving: ReceiveProgress?
     private(set) var isCancellingReceive = false
@@ -648,6 +650,7 @@ final class AppModel {
         if let current = pendingRequest { resolve(current.id, approved: false) }
         continuations[request.id] = continuation
         pendingRequest = request
+        pendingDeadline = Date().addingTimeInterval(TimeInterval(AppModel.approvalTimeout.components.seconds))
         UINotificationFeedbackGenerator().notificationOccurred(.warning)
         let id = request.id
         Task { [weak self] in
@@ -658,7 +661,10 @@ final class AppModel {
 
     /// Called by the approval screen (and by the timeout).
     func resolve(_ id: UUID, approved: Bool) {
-        if pendingRequest?.id == id { pendingRequest = nil }
+        if pendingRequest?.id == id {
+            pendingRequest = nil
+            pendingDeadline = nil
+        }
         continuations.removeValue(forKey: id)?.resume(returning: approved)
     }
 

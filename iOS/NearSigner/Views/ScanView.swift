@@ -14,7 +14,7 @@ struct ScanView: View {
         switch model.cameraTransfer {
         case .scanning, nil: return "Scan Code"
         case .processing: return "Request received"
-        case .response: return "Answer"
+        case .response: return "Show the Computer"
         }
     }
 
@@ -41,10 +41,6 @@ struct ScanView: View {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("Cancel") { model.cancelCameraTransfer() }
                     }
-                case .response:
-                    ToolbarItem(placement: .confirmationAction) {
-                        CloseButton { model.cancelCameraTransfer() }
-                    }
                 default:
                     ToolbarItem(placement: .confirmationAction) { EmptyView() }
                 }
@@ -53,12 +49,24 @@ struct ScanView: View {
         // While the signer has the request, its approval screen is the way to stop; closing this
         // sheet would lose the answer.
         .interactiveDismissDisabled(model.cameraTransfer == .processing)
-        // A tap of the hand when the whole request is in, and when the answer is ready.
-        .sensoryFeedback(.success, trigger: stage)
+        // A tap of the hand when the whole request is in, and a warning when it failed. A signed
+        // answer already got its tap from the model; a decline, the person's own choice, and
+        // closing get none.
+        .sensoryFeedback(trigger: model.cameraTransfer) { _, new in
+            switch new {
+            case .processing: return .success
+            case let .response(response) where response.status != .ok && response.status != .userRejected: return .warning
+            default: return nil
+            }
+        }
         .onChange(of: model.cameraTransfer == nil) { _, closed in
             if closed { dismiss() }
         }
+        // A long request takes minutes to read with nobody touching the phone, and the answer is
+        // shown with the screen turned away: Auto-Lock would end both.
+        .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
         .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
             if model.cameraTransfer != .processing { model.cancelCameraTransfer() }
         }
     }
@@ -108,46 +116,65 @@ private struct ScanningView: View {
             VStack {
                 StepLabel(step: 1)
                     .padding(.top, 8)
-                Spacer()
-                status
-                    .card()
-                    .padding()
-                    .animation(.signer, value: progress == nil)
+                if cameraShown {
+                    Spacer()
+                    status
+                        .card()
+                        .padding()
+                        .animation(reduceMotion ? .easeInOut(duration: 0.15) : .signer, value: progress == nil)
+                } else {
+                    // No camera to look through: what is wrong and the way out take the middle
+                    // of the screen, not a card under an empty space.
+                    unavailable
+                        .frame(maxHeight: .infinity)
+                }
             }
         }
         .onAppear { withSignerAnimation(reduceMotion) { opened = true } }
     }
 
+    /// The camera can't be used: access is off, not decided yet, or the camera failed.
     @ViewBuilder
-    private var status: some View {
+    private var unavailable: some View {
         switch scanner.permission {
         case .denied:
-            VStack(alignment: .leading, spacing: 10) {
-                Label("Camera access is off", systemImage: "camera.fill")
-                    .font(.headline)
-                Text("NEAR Signer needs the camera to read the codes on your computer's screen. Allow it in Settings.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button("Open Settings") {
+            ContentUnavailableView {
+                Label("Camera Access Is Off", systemImage: "camera.fill")
+            } description: {
+                Text("NEAR Signer needs the camera to read the code on your computer's screen. Turn on Camera for NEAR Signer in Settings.")
+            } actions: {
+                Button {
                     if let url = URL(string: UIApplication.openSettingsURLString) {
                         UIApplication.shared.open(url)
                     }
+                } label: {
+                    Text("Open Settings").frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .prominentActionStyle()
+                .controlSize(.large)
             }
         case .undetermined:
-            Label("Waiting for camera access…", systemImage: "camera.fill")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+            ContentUnavailableView {
+                Label("Camera Access", systemImage: "camera.fill")
+            } description: {
+                Text("Allow the camera when iOS asks, so NEAR Signer can read the code on your computer's screen.")
+            }
         case .authorized:
-            if let failure = scanner.failure {
-                Label(failure, systemImage: "camera.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if let progress {
+            ContentUnavailableView {
+                Label("The Camera Isn't Working", systemImage: "camera.fill")
+            } description: {
+                Text(scanner.failure ?? "")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var status: some View {
+        switch scanner.permission {
+        case .denied, .undetermined:
+            EmptyView()
+        case .authorized:
+            if let progress {
                 ProgressCard(progress: progress, speed: speed)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
@@ -201,10 +228,16 @@ private struct ProcessingView: View {
     var body: some View {
         VStack(spacing: 16) {
             StepLabel(step: 2)
-            ResultBadge(success: true, size: 72)
+            // Not a check mark: nothing is approved yet.
+            Image(systemName: "doc.text.magnifyingglass")
+                .font(.system(size: 30, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 72, height: 72)
+                .background(Color.accentColor.opacity(0.15), in: Circle())
+                .accessibilityHidden(true)
             Text("Request received")
                 .font(.headline)
-            Text("Check it on the screen that appears, then approve or reject it.")
+            Text("Check it on the screen that appears and answer there.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -229,11 +262,11 @@ private struct ResponseView: View {
     private var explanation: String? {
         switch response.status {
         case .ok, .userRejected: return nil
-        case .parseFailed: return "The request couldn't be decoded, so nothing was signed."
-        case .badPath: return "The computer asked for a key outside NEAR's derivation paths, so nothing was signed."
+        case .parseFailed: return "The request couldn't be read, so nothing was signed."
+        case .badPath: return "The computer asked for an account this phone doesn't use, so nothing was signed."
         case .publicKeyMismatch: return "The transaction names a key this phone doesn't have for that account, so nothing was signed."
         case .locked: return "The key couldn't be unlocked, so nothing was signed."
-        default: return "Nothing was signed (\(response.status.description))."
+        default: return "Something went wrong, so nothing was signed."
         }
     }
 
@@ -257,6 +290,24 @@ private struct ResponseView: View {
                 if declined {
                     ResultBadge(success: false, size: 72)
                 }
+                // The code comes first, so it is whole on screen even on the smallest iPhone: the
+                // person turns the phone around and won't scroll.
+                Group {
+                    if response.fitsOneCode {
+                        QRCodeView(value: response.text)
+                    } else if let frames = try? response.frames() {
+                        // A quantum-safe key or signature: more than one code holds, so a loop of
+                        // codes for the camera, and the text to paste.
+                        AnimatedCodeView(sender: frames)
+                    }
+                }
+                .frame(maxWidth: declined ? 200 : 300)
+                .containerRelativeFrame(.vertical) { height, _ in
+                    min(height * 0.6, declined ? 200 : 300)
+                }
+                .shadow(color: Color.accentColor.opacity(0.18), radius: 18, y: 6)
+                .scaleEffect(shown || reduceMotion ? 1 : 0.85)
+                .opacity(shown ? 1 : 0)
                 VStack(spacing: 6) {
                     Text(title)
                         .font(.title2.bold())
@@ -269,31 +320,37 @@ private struct ResponseView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let explanation {
-                    WarningCard(text: explanation + " This code tells your computer.")
-                }
-                Group {
-                    if response.fitsOneCode {
-                        QRCodeView(value: response.text)
-                    } else if let frames = try? response.frames() {
-                        // A quantum-safe key or signature: more than one code holds, so a loop of
-                        // codes for the camera, and the text to paste.
-                        AnimatedCodeView(sender: frames)
+                    VStack(spacing: 8) {
+                        WarningCard(text: explanation + " This code tells your computer.")
+                        DisclosureGroup("Details") {
+                            Text(verbatim: response.status.description)
+                                .font(.footnote.monospaced())
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 4)
+                        }
+                        .font(.footnote)
+                        .padding(.horizontal, 4)
                     }
                 }
-                .frame(maxWidth: declined ? 200 : 300)
-                .shadow(color: Color.accentColor.opacity(0.18), radius: 18, y: 6)
-                .scaleEffect(shown || reduceMotion ? 1 : 0.85)
-                .opacity(shown ? 1 : 0)
                 DisclosureGroup("Camera not working?") {
                     VStack(spacing: 10) {
-                        Text("Type these letters on your computer instead.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                        DataText(response.groupedText)
-                            .font(.callout.monospaced())
-                            .multilineTextAlignment(.center)
-                            .lineLimit(response.fitsOneCode ? nil : 6)
-                            .valueMenu(response.text, title: "Answer")
+                        if response.fitsOneCode {
+                            Text("Type these letters on your computer instead.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            DataText(response.groupedText)
+                                .font(.callout.monospaced())
+                                .multilineTextAlignment(.center)
+                                .valueMenu(response.text, title: "Answer")
+                        } else {
+                            // Thousands of letters: too many to type, so only the copy is offered.
+                            Text("This answer is too long to type. Copy it and paste it on your computer.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         // For a phone that is online: Universal Clipboard pastes it on a Mac.
                         CopyButton(value: response.text, label: "Copy code")
                             .secondaryActionStyle()
@@ -317,6 +374,7 @@ private struct ResponseView: View {
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .onAppear { withSignerAnimation(reduceMotion) { shown = true } }
+        .fullBrightness()
         .bottomActionBar {
             Button(action: done) {
                 Text("Done").frame(maxWidth: .infinity)
@@ -324,6 +382,76 @@ private struct ResponseView: View {
             .prominentActionStyle()
             .controlSize(.large)
             .padding()
+        }
+    }
+}
+
+// MARK: - Brightness
+
+extension View {
+    /// Full screen brightness while this view is up and the app is in the foreground: a webcam
+    /// reads a bright code better, and the person can't see the screen dim while it faces away.
+    func fullBrightness() -> some View {
+        modifier(FullBrightness())
+    }
+}
+
+/// Raises the brightness of the screen the view is on, and puts the person's own setting back
+/// when the view goes or the app leaves the foreground.
+private struct FullBrightness: ViewModifier {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var screen: UIScreen?
+    /// The person's brightness while it is raised; nil while it isn't.
+    @State private var saved: CGFloat?
+
+    func body(content: Content) -> some View {
+        content
+            // Kept once found: the view leaves its window before `onDisappear` restores.
+            .background(ScreenReader { screen = $0 }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true))
+            .onChange(of: screen) { raise() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { raise() } else { restore() }
+            }
+            .onDisappear { restore() }
+    }
+
+    private func raise() {
+        guard let screen, saved == nil, scenePhase == .active else { return }
+        saved = screen.brightness
+        screen.brightness = 1
+    }
+
+    private func restore() {
+        guard let screen, let level = saved else { return }
+        screen.brightness = level
+        saved = nil
+    }
+}
+
+/// Reports the screen of the window scene the view is in, once it is in a window.
+private struct ScreenReader: UIViewRepresentable {
+    let found: (UIScreen) -> Void
+
+    func makeUIView(context _: Context) -> ReaderView {
+        let view = ReaderView()
+        view.found = found
+        return view
+    }
+
+    func updateUIView(_ view: ReaderView, context _: Context) {
+        view.found = found
+    }
+
+    final class ReaderView: UIView {
+        var found: ((UIScreen) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard let screen = window?.windowScene?.screen else { return }
+            // Outside the layout pass that called this, so the state change is safe.
+            Task { @MainActor [found] in found?(screen) }
         }
     }
 }

@@ -55,9 +55,12 @@ struct ScanReticle: View {
     /// Nil while it looks; 0 to 1 once a request is arriving.
     let fraction: Double?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var breathe = false
 
     private var locked: Bool { fraction != nil }
+
+    /// Breathes while it looks: stops once a request is arriving and starts again if it starts
+    /// over, and stops at once when Reduce Motion is turned on.
+    private var breathes: Bool { !locked && !reduceMotion }
 
     var body: some View {
         ZStack {
@@ -84,12 +87,14 @@ struct ScanReticle: View {
             }
         }
         .frame(width: 250, height: 250)
-        .scaleEffect(locked ? 0.8 : (breathe ? 1.03 : 1))
-        .animation(reduceMotion ? nil : .signer, value: locked)
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) { breathe = true }
+        // The breath and the closing in scale on separate modifiers, so neither cuts the other off.
+        .phaseAnimator([1.0, 1.03]) { content, scale in
+            content.scaleEffect(breathes ? scale : 1)
+        } animation: { _ in
+            .easeInOut(duration: 1.4)
         }
+        .scaleEffect(locked ? 0.8 : 1)
+        .animation(reduceMotion ? nil : .signer, value: locked)
         .accessibilityHidden(true)
     }
 

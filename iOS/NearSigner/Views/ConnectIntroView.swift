@@ -1,14 +1,16 @@
 import SwiftUI
 
 /// Walkthrough for using NEAR Signer from websites: the request comes in through the camera as
-/// QR codes and the answer goes back as one, with no radio. Apps that offer only Ledger reach it
-/// over Bluetooth in Ledger Mode. Shown after the first wallet
-/// is added, and from How to connect.
+/// QR codes and the answer goes back as one, with no radio. Shown after the first wallet is added,
+/// and from How to connect. Ledger Mode, for apps that offer only Ledger, is one link away on the
+/// last page rather than a page of its own: most people never need it.
 struct ConnectIntroView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var page = 0
+    @State private var showsLedger = false
 
-    private static let pageCount = 5
+    private static let pageCount = 4
 
     private var isLastPage: Bool { page == ConnectIntroView.pageCount - 1 }
 
@@ -26,13 +28,14 @@ struct ConnectIntroView: View {
                     }
                 }
         }
+        .sheet(isPresented: $showsLedger) { LedgerModeSheet() }
     }
 
     private var content: some View {
         VStack(spacing: 0) {
             TabView(selection: $page) {
                 IntroPage(title: "Choose NEAR Signer",
-                          text: "On a NEAR website, tap Connect Wallet and pick NEAR Signer. It shows a code made for this phone.") {
+                          text: "On a NEAR website, click Connect Wallet and pick NEAR Signer. It shows a code made for this phone.") {
                     WalletPickerIllustration()
                 }
                 .tag(0)
@@ -50,16 +53,11 @@ struct ConnectIntroView: View {
                 .tag(2)
 
                 IntroPage(title: "Show the answer back",
-                          text: "Turn this phone around to face the computer's camera. Its window closes by itself once it has read the code.") {
+                          text: "Turn this phone around to face the computer's camera. The camera window on the computer closes by itself once it has read the code.",
+                          ledgerLink: { showsLedger = true }) {
                     AnswerCodeIllustration()
                 }
                 .tag(3)
-
-                IntroPage(title: "Only got a Ledger option?",
-                          text: "Some apps only offer Ledger. Turn on Ledger Mode here, choose Ledger there, then pick NEAR Signer in the Bluetooth list.") {
-                    LedgerStandInIllustration()
-                }
-                .tag(4)
             }
             .tabViewStyle(.page(indexDisplayMode: .always))
             .indexViewStyle(.page(backgroundDisplayMode: .always))
@@ -68,7 +66,7 @@ struct ConnectIntroView: View {
                 if isLastPage {
                     dismiss()
                 } else {
-                    withAnimation { page += 1 }
+                    withSignerAnimation(reduceMotion) { page += 1 }
                 }
             } label: {
                 Text(isLastPage ? "Got it" : "Next")
@@ -85,6 +83,8 @@ struct ConnectIntroView: View {
 private struct IntroPage<Illustration: View>: View {
     let title: String
     let text: String
+    /// Opens the Ledger Mode explanation; nil on pages without the link.
+    var ledgerLink: (() -> Void)?
     @ViewBuilder let illustration: () -> Illustration
 
     var body: some View {
@@ -100,6 +100,11 @@ private struct IntroPage<Illustration: View>: View {
                     Text(text)
                         .font(.body)
                         .foregroundStyle(.secondary)
+                    if let ledgerLink {
+                        Button("Only got a Ledger option?", action: ledgerLink)
+                            .font(.subheadline.weight(.semibold))
+                            .frame(minHeight: 44)
+                    }
                 }
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
@@ -109,6 +114,43 @@ private struct IntroPage<Illustration: View>: View {
             // Room for the page dots.
             .padding(.bottom, 48)
         }
+    }
+}
+
+/// For apps that offer only Ledger: what Ledger Mode does and the three steps, over the walkthrough.
+private struct LedgerModeSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 28) {
+                    LedgerStandInIllustration()
+                        .frame(maxWidth: 320)
+                        .accessibilityHidden(true)
+                    VStack(spacing: 12) {
+                        Text("Only got a Ledger option?")
+                            .font(.title2.bold())
+                        Text("Some apps only offer Ledger. Turn on Ledger Mode on this phone's home screen, choose Ledger in the app, then pick NEAR Signer in the Bluetooth list.")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                    }
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 28)
+                .padding(.vertical, 24)
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle("Ledger Mode")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    CloseButton { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
 
@@ -147,8 +189,8 @@ private struct LedgerStandInIllustration: View {
     }
 }
 
-/// A website's wallet list with the Ledger entry picked out. The other entries are deliberately
-/// blank: lists differ between sites, but every one that supports Ledger has this entry.
+/// A website's wallet list with the NEAR Signer entry picked out. The other entries are
+/// deliberately blank: lists differ between sites.
 private struct WalletPickerIllustration: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -157,10 +199,8 @@ private struct WalletPickerIllustration: View {
                 .padding(.bottom, 2)
             ForEach(0..<2, id: \.self) { _ in placeholderRow }
             HStack(spacing: 12) {
-                LedgerDeviceShape()
-                    .stroke(Color.primary, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
-                    .frame(width: 32, height: 32)
-                Text("Ledger")
+                AppMark(size: 32)
+                Text("NEAR Signer")
                     .font(.body.weight(.semibold))
                 Spacer()
                 Text("Choose this")

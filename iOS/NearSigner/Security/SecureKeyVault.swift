@@ -29,9 +29,9 @@ enum VaultError: LocalizedError {
         case .noSecureEnclave:
             return "This device has no Secure Enclave, so NEAR Signer cannot protect keys on it."
         case .biometryChanged:
-            return "This wallet can't be unlocked: the enrolled faces or fingers changed since Strict Face ID was turned on. Remove the wallet and restore it from its recovery phrase."
+            return "This wallet can't be unlocked: the enrolled faces or fingers changed since \(SecureKeyVault.strictName) was turned on. Remove the wallet and restore it from its recovery phrase."
         case .biometryUnavailable:
-            return "Strict Face ID needs Face ID or Touch ID to be set up on this phone."
+            return "\(SecureKeyVault.strictName) needs Face ID or Touch ID to be set up on this phone."
         case let .deleteFailed(status):
             let message = SecCopyErrorMessageString(status, nil) as String? ?? "unknown error"
             return "The key could not be deleted (\(status): \(message))."
@@ -238,7 +238,7 @@ final class SecureKeyVault: KeyVault, @unchecked Sendable {
     /// back to Face ID / passcode. Needs Face ID either way. A wallet whose strict key no longer
     /// opens (the biometrics changed) is reported and left as is.
     func setStrictBiometrics(_ enabled: Bool) async throws {
-        let context = try await authenticate(reason: enabled ? "Turn on Strict Face ID" : "Turn off Strict Face ID",
+        let context = try await authenticate(reason: enabled ? "Turn on \(SecureKeyVault.strictName)" : "Turn off \(SecureKeyVault.strictName)",
                                              biometricsOnly: true)
         // With Strict Face ID from an earlier version, a face enrolled since then can't change it.
         if let legacy = legacyStrictState, context.evaluatedPolicyDomainState != legacy {

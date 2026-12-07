@@ -37,14 +37,16 @@ The app is built for people who are not developers:
 - **Readable requests.** Common operations get a summary card with token icons: NEAR transfers,
   token transfers (NEP-141), wrapping NEAR, Sputnik DAO proposals and votes, and NEAR Intents (deposits,
   withdrawals, swaps and other signed intents). Every field stays available below the card.
-- **Connect walkthrough.** After the first wallet is added, a short walkthrough shows the camera
-  way: choose NEAR Signer on a NEAR website, scan its code, check and approve, then turn the phone
-  to the computer's camera; and, last, Ledger Mode for apps that offer only a Ledger. How it works
-  can show it again.
+- **Connect walkthrough.** After the first wallet is added, a four-page walkthrough shows the
+  camera way: choose NEAR Signer on a NEAR website, scan its code, check and approve, then turn the
+  phone to the computer's camera. A link on the last page, "Only got a Ledger option?", explains
+  Ledger Mode for apps that offer only a Ledger. How to connect (on the home screen and in
+  Settings) lists the same steps and can show the walkthrough again.
 - **Camera first, Ledger Mode for the rest.** The home screen opens on "Ready when your computer
   is" and one Scan Code button. Bluetooth is Ledger Mode, a switch under it, off until turned on;
   with it on, the connection shows as one icon and one sentence, with a button for the next step
-  (allow access, how to connect).
+  (allow access, how to connect). If camera access is off, Scan Code opens on a full screen that
+  says so and has one Open Settings button.
 - **Plain language first.** Derivation
   paths, hashes and protocol details sit behind "Advanced" and "Technical details".
 - **Values leave by QR code.** Touch and hold any value (account ids, hashes, signatures,
@@ -59,14 +61,19 @@ The app is built for people who are not developers:
   type. The phone and the computer count the same three steps (scan, approve, show the answer).
   The viewfinder closes in and turns green once a request is arriving, with its percentage; the
   answer pops in; a declined request says so calmly and still shows a code, so the computer's
-  window closes instead of waiting. Approve fills with light during the second it ignores taps.
-  Under Reduce Motion, these change without moving.
+  window closes instead of waiting. The answer screen ("Show the Computer") puts the code first,
+  turns the brightness up and keeps the screen awake. Approve fills with light during the second
+  it ignores taps; Reject is the quieter button. A request not answered within four minutes is
+  rejected by itself: the last minute counts down on screen ("Closes in 0:45"). Under Reduce
+  Motion, these change without moving.
 - **Light and dark mode.** The app follows the system setting by default. Settings › Appearance
   can force light or dark.
 - **App lock.** Like a banking app, NEAR Signer opens on a lock screen and asks for Face ID by
   itself (with the passcode as fallback). "Use Passcode" opens it with the passcode alone, without
   scanning a face, and the lock screen remembers that choice. It locks again whenever you leave
   it. Settings › Security › Lock app turns it off.
+- **Settings in order of importance.** Wallets, the security checklist and Advanced come first,
+  then Security, Connection (Ledger Mode, How to connect), Appearance, and the delete buttons last.
 
 ## Can an iPhone do this? (Apple platform constraints)
 
@@ -361,13 +368,19 @@ it on a Mac through Universal Clipboard).
   restore them from their recovery phrases. Strict Face ID turned on in an earlier version stays
   enforced by the app until the user confirms the one-time key update it offers. A quantum-safe
   wallet keeps the setting it was created with: its enclave key cannot be made again without
-  becoming another key, so the switch leaves it alone.
+  becoming another key, so the switch leaves it alone. Turning Strict Face ID on asks first,
+  saying that a changed Face ID makes the wallets unusable until they are restored from their
+  recovery phrases.
 - **Recovery phrase generation.** 256 bits from the system's cryptographically secure generator
   (`SecRandomCopyBytes`, whose status is checked), never a seeded or time-based PRNG. Output only a
   broken generator produces (all one byte value, or the same bytes twice in a row) stops the
   setup. The new phrase is decoded again and must give back the same entropy. Tests check the
   Trezor BIP-39 vectors, which were also recomputed independently in Python. Before moving on from
   the words, the user has to confirm they understand that losing them loses the wallet for good.
+  The three steps (read the warning, write the words, pick three of them back) are numbered "Step
+  N of 3"; while a step's button is off, a line above it says what turns it on. The words are made
+  once per attempt; Cancel asks before throwing them away, and a screenshot of them offers to make
+  new ones.
 - **Typing secrets.** Third-party keyboards are disabled app-wide, recovery-phrase and key inputs
   are hidden while the screen is recorded or mirrored, and a pasted secret is cleared from the
   pasteboard after import, or when the screen is left. Clearing doesn't read the pasteboard, so
@@ -408,7 +421,7 @@ it on a Mac through Universal Clipboard).
 
 ## Wallets and accounts
 
-- **Wallets.** Each recovery phrase, imported private key or Secure Enclave key is a wallet with
+- **Wallets.** Each recovery phrase, imported private key or phone-only key is a wallet with
   its own accounts. The wallet button on the home screen switches between them and adds new ones.
   The same secret cannot be added twice.
 - **Quantum-safe accounts.** A recovery phrase gives two accounts at once: **Account 1**
@@ -428,12 +441,14 @@ it on a Mac through Universal Clipboard).
   strength (NEP-649), which the screen says; the app generates 24 words. NEP-649's short default
   path, `m/44'/397'/0'`, has 3 levels, which the Ledger protocol can't address (as for ed25519):
   import that key's seed instead.
-- **Secure Enclave key** (Add wallet › Advanced; iOS 26): an ML-DSA-65 key the Secure Enclave
+- **Phone-only key** (Add wallet › Advanced; iOS 26): an ML-DSA-65 key the Secure Enclave
   makes and keeps, for people who want a key that never exists outside the chip. It can't have a
   recovery phrase: the Secure Enclave generates its keys itself and imports none, so a key derived
   from a phrase can only be held the way the phrase's other keys are (wrapped by an enclave key,
   unlocked for one signature). A wallet of its own, a single quantum-safe account that answers
-  every ML-DSA-65 path; lost with the phone.
+  every ML-DSA-65 path; lost with the phone, which the app says before creating or removing one.
+  Quantum-safe accounts show their number on a rounded square, classic ones on a circle, so
+  Account 1 and Quantum-safe account 1 don't look alike.
 - **Which wallet answers.** A computer asking for a public key gets the **active** wallet's.
   Signing requests name the key that must sign, so they go to the wallet that owns that key,
   whichever is active. A dapp connected earlier to another wallet keeps working, and the approval
@@ -448,14 +463,14 @@ it on a Mac through Universal Clipboard).
 - An imported private key is a single account and answers every path. `ed25519:…` (32 or 64
   bytes) is the usual form; `ml-dsa-65:…` with a 32-byte seed imports a quantum-safe key that
   signs in software (CryptoKit, iOS 26), wrapped and unlocked like an ed25519 secret, not held by
-  the Secure Enclave as a Secure Enclave key is.
+  the Secure Enclave as a phone-only key is.
 - To use Account N from near-cli-rs, pass `--seed-phrase-hd-path "44'/397'/0'/0'/N'"`.
-- **Named accounts.** "NEAR account name" on the account screen sets the named account the key
+- **Named accounts.** "NEAR name" on the account screen sets the named account the key
   controls. Names seen in approved requests are offered as suggestions to confirm with one tap:
   named accounts that signed with the key, and accounts created with it (CreateAccount + AddKey
   on a subaccount of the signer, or `create_account` on the `near` / `testnet` registrar). They
   are never applied automatically, because an app can send a request in any account's name and
-  the offline phone cannot check it.
+  the offline phone cannot check it. "Nickname" is the label kept on this phone ("Account 1").
 
 ## Readable requests
 
@@ -495,8 +510,8 @@ that get full access, tokens that can't be taken at face value. How a request wo
 submits a meta-transaction, a DAO calls a contract when a proposal passes) is not a warning, and
 the 1 yoctoNEAR confirmation deposit many contracts require reads "1 yoctoNEAR", in normal-size
 text. Titles shorten implicit account ids (`5bb0a9…8123ca`); the card shows them in full. A
-meta-transaction reads like any other request; a relay icon next to the network marks it, and
-tapping the icon explains that an app sends it and pays the network fee.
+meta-transaction reads like any other request; a "Relayed" badge next to the network marks it,
+and tapping it explains that an app sends it and pays the network fee.
 
 Large requests arrive slowly over Bluetooth (a 1 MB deployment is thousands of APDUs). Once a
 request passes 8 KB, a "Receiving a request" card shows the bytes received, speed, time left and
@@ -534,7 +549,9 @@ entry contains:
 
 The details screen decodes the payload again and shows exactly what was on screen at approval
 time, in the same order and with the same cards. It also shows a QR code of the explorer link, to open on another device. Public-key exports
-appear only for the first export of a path and for rejections.
+appear only for the first export of a path and for rejections. Each row of the list shows the
+title on its own line, with the outcome, account and time under it. Settings › Delete all
+history asks first.
 
 ## Testing
 

@@ -5,6 +5,12 @@ import UIKit
 struct HomeView: View {
     let model: AppModel
     @State private var sheet: Sheet?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// "Face ID", "Touch ID", or "your passcode" on a phone without biometrics.
+    private var confirmWith: String {
+        SecureKeyVault.hasBiometrics ? SecureKeyVault.biometryName : "your passcode"
+    }
 
     /// Opens a history entry. Account rows already navigate by plain UUID.
     private struct RecordLink: Hashable {
@@ -36,7 +42,7 @@ struct HomeView: View {
                 // Ledger Mode: Bluetooth, for apps that offer only a Ledger.
                 Section {
                     Toggle(isOn: Binding(get: { model.bluetoothEnabled },
-                                         set: { on in withAnimation(.signer) { model.setBluetoothEnabled(on) } })) {
+                                         set: { on in withSignerAnimation(reduceMotion) { model.setBluetoothEnabled(on) } })) {
                         Label {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Ledger Mode")
@@ -52,7 +58,7 @@ struct HomeView: View {
                         ConnectionCard(state: model.connection,
                                        showGuide: { sheet = .guide },
                                        enableBluetooth: { model.setBluetoothEnabled(true) })
-                            .transition(.move(edge: .top).combined(with: .opacity))
+                            .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                     }
                 }
 
@@ -81,7 +87,7 @@ struct HomeView: View {
                     Text("Accounts")
                 } footer: {
                     if model.accounts.isEmpty {
-                        Text("Add Account 1 to see its address. You'll confirm with Face ID.")
+                        Text("Add Account 1 to see its address. You'll confirm with \(confirmWith).")
                     } else if model.wallets.wallets.count > 1 {
                         Text("Computers connect to \(model.activeWallet?.name ?? "this wallet"). Tap the wallet button to switch.")
                     }
@@ -226,11 +232,12 @@ extension ConnectionState {
 
 struct ConnectionIcon: View {
     let state: ConnectionState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Image(systemName: state.symbol)
             .foregroundStyle(state.tint)
-            .symbolEffect(.pulse, options: .repeating, isActive: state.isWaiting)
+            .symbolEffect(.pulse, options: .repeating, isActive: state.isWaiting && !reduceMotion)
     }
 }
 
@@ -318,7 +325,7 @@ struct ScanCard: View {
             .prominentActionStyle()
             .controlSize(.large)
             .buttonBorderShape(.capsule)
-            Button("How it works", action: showGuide)
+            Button("How to connect", action: showGuide)
                 .font(.subheadline)
                 .frame(maxWidth: .infinity)
                 .buttonStyle(.borderless)
@@ -333,9 +340,16 @@ struct LastResultRow: View {
     let record: HistoryRecord
     let onDismiss: () -> Void
 
+    /// A camera answer reaches the computer only if its camera read the code, which the phone
+    /// can't know.
+    private var viaCamera: Bool { record.transport == "Camera" }
+
     private var headline: String {
         switch record.outcome {
         case .approved:
+            if viaCamera {
+                return record.kind == .publicKey ? "Address shown as a code" : "Signed. Answer shown as a code"
+            }
             return record.kind == .publicKey ? "Address shared with your computer" : "Signed and sent to your computer"
         case .rejected:
             return "Request rejected"
@@ -371,6 +385,9 @@ struct LastResultRow: View {
                     .foregroundStyle(.secondary)
                     .frame(width: 28, height: 28)
                     .background(Color(uiColor: .tertiarySystemFill), in: Circle())
+                    // A small circle, with room around it to tap.
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             // Borderless, so the button keeps its own taps inside the row's NavigationLink.
             .buttonStyle(.borderless)
