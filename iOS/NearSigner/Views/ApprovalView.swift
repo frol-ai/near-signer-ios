@@ -10,6 +10,10 @@ struct ApprovalView: View {
     /// way cannot approve it. The moment restarts whenever the app comes back to the foreground: a
     /// request can arrive while Control Center or a system alert hides the app.
     @State private var armed = false
+    @State private var shown = false
+    /// Goes true as the wait starts, so the light can sweep across Approve during it.
+    @State private var arming = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var target: (wallet: Wallet?, account: Account?) { model.target(of: request) }
 
@@ -68,6 +72,8 @@ struct ApprovalView: View {
     private var header: some View {
         VStack(spacing: 12) {
             SymbolBadge(symbol: request.display.symbol, size: 64)
+                .scaleEffect(shown || reduceMotion ? 1 : 0.6)
+                .opacity(shown ? 1 : 0)
             DataText(headline)
                 .font(.title2.bold())
                 .multilineTextAlignment(.center)
@@ -76,6 +82,7 @@ struct ApprovalView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 8)
+        .onAppear { withSignerAnimation(reduceMotion) { shown = true } }
     }
 
     private var accountCard: some View {
@@ -139,13 +146,25 @@ struct ApprovalView: View {
             .prominentActionStyle()
             .controlSize(.large)
             .disabled(!armed)
+            // While Approve waits, a light sweeps across it, so the wait reads as on purpose.
+            .overlay {
+                Capsule()
+                    .fill(Color.accentColor.opacity(0.35))
+                    .scaleEffect(x: arming ? 1 : 0.001, anchor: .leading)
+                    .opacity(armed || reduceMotion ? 0 : 1)
+                    .allowsHitTesting(false)
+            }
+            .clipShape(Capsule())
+            .sensoryFeedback(.impact(weight: .light), trigger: armed) { _, now in now }
         }
         .padding()
         .task(id: model.isSceneActive) { [active = model.isSceneActive] in
             armed = false
+            arming = false
             guard active else { return }
+            withAnimation(.linear(duration: 1)) { arming = true }
             try? await Task.sleep(for: .seconds(1))
-            if !Task.isCancelled { armed = true }
+            if !Task.isCancelled { withAnimation(.easeOut(duration: 0.2)) { armed = true } }
         }
     }
 

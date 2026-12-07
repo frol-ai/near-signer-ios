@@ -8,12 +8,13 @@ import UIKit
 struct ScanView: View {
     let model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var title: String {
         switch model.cameraTransfer {
-        case .scanning, nil: return "Scan from computer"
+        case .scanning, nil: return "Scan Code"
         case .processing: return "Request received"
-        case .response: return "Show to your computer"
+        case .response: return "Answer"
         }
     }
 
@@ -31,6 +32,7 @@ struct ScanView: View {
                     Color.clear
                 }
             }
+            .animation(reduceMotion ? .easeInOut(duration: 0.15) : .signer, value: stage)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -51,11 +53,24 @@ struct ScanView: View {
         // While the signer has the request, its approval screen is the way to stop; closing this
         // sheet would lose the answer.
         .interactiveDismissDisabled(model.cameraTransfer == .processing)
+        // A tap of the hand when the whole request is in, and when the answer is ready.
+        .sensoryFeedback(.success, trigger: stage)
         .onChange(of: model.cameraTransfer == nil) { _, closed in
             if closed { dismiss() }
         }
         .onDisappear {
             if model.cameraTransfer != .processing { model.cancelCameraTransfer() }
+        }
+    }
+}
+
+extension ScanView {
+    /// Which screen is up, for the transitions between them.
+    private var stage: Int {
+        switch model.cameraTransfer {
+        case .scanning, nil: return 0
+        case .processing: return 1
+        case .response: return 2
         }
     }
 }
@@ -66,24 +81,41 @@ private struct ScanningView: View {
     let progress: OpticalProgress?
     let speed: Double?
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var opened = false
+
     private var cameraShown: Bool { scanner.permission == .authorized && scanner.failure == nil }
+
+    private var fraction: Double? {
+        guard let progress else { return nil }
+        return Double(progress.known) / Double(max(progress.total, 1))
+    }
 
     var body: some View {
         ZStack {
             if cameraShown {
+                // The camera grows into place as the sheet opens.
                 CameraPreview(session: scanner.session)
                     .ignoresSafeArea()
+                    .scaleEffect(opened || reduceMotion ? 1 : 1.12)
+                    .opacity(opened ? 1 : 0)
+                ScanReticle(fraction: fraction)
+                    .padding(.bottom, 120)
             } else {
                 Color(uiColor: .systemGroupedBackground)
                     .ignoresSafeArea()
             }
             VStack {
+                StepLabel(step: 1)
+                    .padding(.top, 8)
                 Spacer()
                 status
                     .card()
                     .padding()
+                    .animation(.signer, value: progress == nil)
             }
         }
+        .onAppear { withSignerAnimation(reduceMotion) { opened = true } }
     }
 
     @ViewBuilder
@@ -119,10 +151,10 @@ private struct ScanningView: View {
                 ProgressCard(progress: progress, speed: speed)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label("Point the camera at the codes on your computer's screen", systemImage: "qrcode.viewfinder")
+                    Label("Point your phone at the code on your computer", systemImage: "qrcode.viewfinder")
                         .font(.headline)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("The request appears here once every piece has been seen. It can start from any code.")
+                    Text("The code keeps changing: that's normal. Hold steady until it reaches 100%.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -149,13 +181,14 @@ private struct ProgressCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(progress.total == 1 ? "Receiving the request" : "\(progress.known) of \(progress.total) pieces")
+            Text(progress.total == 1 ? "Reading the code" : "Reading the code: \(progress.known) of \(progress.total) pieces")
                 .font(.headline.monospacedDigit())
+                .contentTransition(.numericText(value: Double(progress.known)))
             ProgressView(value: Double(progress.known), total: Double(max(progress.total, 1)))
             Text(detail)
                 .font(.footnote.monospacedDigit())
                 .foregroundStyle(.secondary)
-            Text("Keep the codes in view until it's done.")
+            Text("Hold steady. The request opens by itself.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
@@ -167,10 +200,11 @@ private struct ProgressCard: View {
 private struct ProcessingView: View {
     var body: some View {
         VStack(spacing: 16) {
-            ProgressView()
+            StepLabel(step: 2)
+            ResultBadge(success: true, size: 72)
             Text("Request received")
                 .font(.headline)
-            Text("Review it on the screen that appears, then approve or reject it.")
+            Text("Check it on the screen that appears, then approve or reject it.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -181,14 +215,20 @@ private struct ProcessingView: View {
     }
 }
 
-/// The answer: one QR code, and the same text in groups of five for typing.
+/// The answer: one QR code, and the same text in groups of five for typing. Step 3 of the
+/// transfer, as the computer says too; a request the person declined gets a calm word first,
+/// and its code lets the computer close its window.
 private struct ResponseView: View {
     let response: OpticalResponse
     let done: () -> Void
+    @State private var shown = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var declined: Bool { response.status == .userRejected }
 
     private var explanation: String? {
         switch response.status {
-        case .ok: return nil
+        case .ok, .userRejected: return nil
         case .parseFailed: return "The request couldn't be decoded, so nothing was signed."
         case .badPath: return "The computer asked for a key outside NEAR's derivation paths, so nothing was signed."
         case .publicKeyMismatch: return "The transaction names a key this phone doesn't have for that account, so nothing was signed."
@@ -197,38 +237,73 @@ private struct ResponseView: View {
         }
     }
 
+    private var title: String {
+        declined ? "No problem" : "Turn your phone around to face the computer"
+    }
+
+    private var subtitle: String {
+        if declined {
+            return "Nothing was signed, and nothing has moved. Show this code to your computer to close its window, or press Cancel there."
+        }
+        return response.fitsOneCode
+            ? "Hold it up to the camera window on your computer, about a hand's width away."
+            : "Hold it up to the camera window on your computer until it has all the codes."
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
+                StepLabel(step: 3)
+                if declined {
+                    ResultBadge(success: false, size: 72)
+                }
+                VStack(spacing: 6) {
+                    Text(title)
+                        .font(.title2.bold())
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let explanation {
                     WarningCard(text: explanation + " This code tells your computer.")
                 }
-                if response.fitsOneCode {
-                    QRCodeView(value: response.text)
-                        .frame(maxWidth: 300)
-                    Text("Show this code to your computer's camera, or type it there.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                } else if let frames = try? response.frames() {
-                    // A quantum-safe key or signature: more than one code holds, so a loop of
-                    // codes for the camera, and the text to paste.
-                    AnimatedCodeView(sender: frames)
-                        .frame(maxWidth: 300)
-                    Text("Show these codes to your computer's camera until it has them all, or copy the code and paste it there.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+                Group {
+                    if response.fitsOneCode {
+                        QRCodeView(value: response.text)
+                    } else if let frames = try? response.frames() {
+                        // A quantum-safe key or signature: more than one code holds, so a loop of
+                        // codes for the camera, and the text to paste.
+                        AnimatedCodeView(sender: frames)
+                    }
                 }
-                DataText(response.groupedText)
-                    .font(.callout.monospaced())
-                    .multilineTextAlignment(.center)
-                    .lineLimit(response.fitsOneCode ? nil : 6)
-                    .valueMenu(response.text, title: "Answer")
-                // For a phone that is online: Universal Clipboard pastes it on a Mac.
-                CopyButton(value: response.text, label: "Copy code")
-                    .secondaryActionStyle()
-                    .controlSize(.small)
+                .frame(maxWidth: declined ? 200 : 300)
+                .shadow(color: Color.accentColor.opacity(0.18), radius: 18, y: 6)
+                .scaleEffect(shown || reduceMotion ? 1 : 0.85)
+                .opacity(shown ? 1 : 0)
+                DisclosureGroup("Camera not working?") {
+                    VStack(spacing: 10) {
+                        Text("Type these letters on your computer instead.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        DataText(response.groupedText)
+                            .font(.callout.monospaced())
+                            .multilineTextAlignment(.center)
+                            .lineLimit(response.fitsOneCode ? nil : 6)
+                            .valueMenu(response.text, title: "Answer")
+                        // For a phone that is online: Universal Clipboard pastes it on a Mac.
+                        CopyButton(value: response.text, label: "Copy code")
+                            .secondaryActionStyle()
+                            .controlSize(.small)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 8)
+                }
+                .font(.subheadline)
+                .card()
                 if response.status == .ok {
                     Text(PublicKey(raw: response.result) != nil
                         ? "It carries your account's public key; the computer checks it."
@@ -241,6 +316,7 @@ private struct ResponseView: View {
             .padding()
         }
         .background(Color(uiColor: .systemGroupedBackground))
+        .onAppear { withSignerAnimation(reduceMotion) { shown = true } }
         .bottomActionBar {
             Button(action: done) {
                 Text("Done").frame(maxWidth: .infinity)

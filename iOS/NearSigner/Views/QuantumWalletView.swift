@@ -39,7 +39,7 @@ struct QuantumWalletView: View {
                     point("person.text.rectangle", "Its own NEAR account",
                           "The key comes with a universal account (an address starting with 0u). Send NEAR to the address to create the account; its first transaction, signed here, activates it. On an existing account, add the public key as an access key instead.")
                     point("antenna.radiowaves.left.and.right", "Bluetooth and camera",
-                          "Computers reach it over Bluetooth or with QR codes (Scan from computer), like any account here. Apps and tools that only know Ledger keys can't use it.")
+                          "Computers reach it with QR codes (Scan Code), or over Bluetooth in Ledger Mode, like any account here. Apps and tools that only know Ledger keys can't use it.")
                     point("exclamationmark.triangle", "No recovery phrase",
                           "There is nothing to write down and nothing to export. If this phone is lost, reset or replaced, the key is gone with it. Keep another key on any account that matters.")
                 }

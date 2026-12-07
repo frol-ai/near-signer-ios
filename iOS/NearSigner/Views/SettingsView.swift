@@ -24,7 +24,7 @@ struct SettingsView: View {
 
                 Section {
                     Toggle(isOn: Binding(get: { model.bluetoothEnabled }, set: { model.setBluetoothEnabled($0) })) {
-                        Label("Bluetooth", systemImage: "antenna.radiowaves.left.and.right")
+                        Label("Ledger Mode", systemImage: "antenna.radiowaves.left.and.right")
                     }
                     Button {
                         showGuide = true
@@ -34,7 +34,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Connection")
                 } footer: {
-                    Text("Computers can find this phone only while NEAR Signer is open.")
+                    Text("For apps that ask for a Ledger: your computer finds this phone over Bluetooth while NEAR Signer is open. Scanning codes works without it.")
                 }
 
                 Section {

@@ -37,23 +37,30 @@ The app is built for people who are not developers:
 - **Readable requests.** Common operations get a summary card with token icons: NEAR transfers,
   token transfers (NEP-141), wrapping NEAR, Sputnik DAO proposals and votes, and NEAR Intents (deposits,
   withdrawals, swaps and other signed intents). Every field stays available below the card.
-- **Connect walkthrough.** After the first wallet is added, a short walkthrough explains that
-  NEAR Signer works as a Ledger: on a NEAR website, choose Ledger in the wallet list, then pick
-  NEAR Signer in the browser's Bluetooth list; and the way without Bluetooth: scan the codes the
-  computer shows, then show the answer code back. How to connect can show it again.
-- **Plain language first.** The home screen shows the connection as one icon and one sentence,
-  with a button for the next step (turn on Bluetooth, allow access, how to connect). Derivation
+- **Connect walkthrough.** After the first wallet is added, a short walkthrough shows the camera
+  way: choose NEAR Signer on a NEAR website, scan its code, check and approve, then turn the phone
+  to the computer's camera; and, last, Ledger Mode for apps that offer only a Ledger. How it works
+  can show it again.
+- **Camera first, Ledger Mode for the rest.** The home screen opens on "Ready when your computer
+  is" and one Scan Code button. Bluetooth is Ledger Mode, a switch under it, off until turned on;
+  with it on, the connection shows as one icon and one sentence, with a button for the next step
+  (allow access, how to connect).
+- **Plain language first.** Derivation
   paths, hashes and protocol details sit behind "Advanced" and "Technical details".
 - **Values leave by QR code.** Touch and hold any value (account ids, hashes, signatures,
   arguments, the raw request) to copy it or show it as a QR code for another device's camera;
   the phone is meant to stay offline, so there are no copy buttons on their own. Values longer
   than a QR code holds (2 331 bytes) can only be copied, and the menu says so. Long values
   scroll where they're shown and also open full screen, where part of them can be selected.
-- **Requests by camera, too.** For people who keep Bluetooth off, "Scan from computer" on the home
-  screen reads a request from QR codes shown by the computer (a web page, a near-connect wallet,
+- **Requests by camera.** "Scan Code" on the home screen reads a request from QR codes shown by
+  the computer (a web page, a near-connect wallet,
   or a terminal), and after the usual approval the phone shows one QR code with the signature for
   the computer's camera (live on a computer, a photo taken in place on a phone or tablet), or to
-  type.
+  type. The phone and the computer count the same three steps (scan, approve, show the answer).
+  The viewfinder closes in and turns green once a request is arriving, with its percentage; the
+  answer pops in; a declined request says so calmly and still shows a code, so the computer's
+  window closes instead of waiting. Approve fills with light during the second it ignores taps.
+  Under Reduce Motion, these change without moving.
 - **Light and dark mode.** The app follows the system setting by default. Settings › Appearance
   can force light or dark.
 - **App lock.** Like a banking app, NEAR Signer opens on a lock screen and asks for Face ID by
@@ -183,7 +190,7 @@ For people who would rather not turn Bluetooth on, a request can also reach the 
 camera, and the answer goes back as one QR code (a short loop of them for a quantum-safe key). The
 computer shows the request as a sequence of
 QR codes (a loop of plain, black-and-white codes, so a terminal can show them too, with block
-characters); the phone scans them with "Scan from computer", shows the request as usual, and after
+characters); the phone scans them with "Scan Code", shows the request as usual, and after
 approval shows a single QR code with the signature, which the computer reads with its camera, or
 the user types. The camera only takes pictures in, so nothing on the phone can be reached from the
 computer; everything in the codes (the request, the signature) is public data anyway.
@@ -674,7 +681,8 @@ node host/optical/near-signer-qr.mjs sign-tx --tx <base64>     # for real: shows
    bundle id from `com.example.near-signer` to something unique.
 2. Turn on Developer Mode on the phone (**Settings › Privacy & Security**), then run the app from
    Xcode. The phone must have a passcode.
-3. Create or restore a wallet. Keep the app open: Bluetooth stops in the background.
+3. Create or restore a wallet. For Bluetooth, turn on Ledger Mode on the home screen (it is off
+   until then) and keep the app open: Bluetooth stops in the background.
 
 **Bluetooth with near-cli-rs** (macOS: allow Bluetooth for your terminal app when asked):
 
@@ -694,7 +702,7 @@ For Account 2, use `--seed-phrase-hd-path "44'/397'/0'/0'/2'"`.
 The phone advertises as a Ledger Nano X. near-cli-rs has no device chooser: it scans for about a
 second and connects to the first Ledger-like device in the list, in an order set by the
 computer's Bluetooth stack. With several phones running NEAR Signer, or a real Nano X nearby,
-keep only one advertising: the app stops Bluetooth in the background, or turn it off in Settings.
+keep only one advertising: the app stops Bluetooth in the background, or turn Ledger Mode off.
 Browsers (near-connect) show a chooser instead.
 
 **Bluetooth with a near-connect dapp**:
@@ -732,7 +740,7 @@ terminal or a phone that can't keep up, or to try a faster one. The
 codes follow the window: a resize or a font change while they are up re-lays them out, and a change
 of height re-cuts the request (the phone starts over). The browser page and the near-connect
 executor pick the bytes per code from the width they have, about 4 pixels a module, keep a small
-request's code small, and the executor follows its width too. On the phone, tap **Scan from computer** on the
+request's code small, and the executor follows its width too. On the phone, tap **Scan Code** on the
 home screen and point the camera at them; the request appears, review it and tap **Approve**. The phone then
 shows one QR code with the signature: hold it up to the computer's camera if the tool offers one,
 or type or paste the letters shown under it at the prompt below the codes (case and spaces don't

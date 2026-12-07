@@ -1,14 +1,14 @@
 import SwiftUI
 
-/// Walkthrough for using NEAR Signer from websites. NEAR Signer stands in for a Ledger, so apps
-/// connect through the Ledger option they already have; without Bluetooth, the request comes in
-/// through the camera as QR codes and the answer goes back as one. Shown after the first wallet
+/// Walkthrough for using NEAR Signer from websites: the request comes in through the camera as
+/// QR codes and the answer goes back as one, with no radio. Apps that offer only Ledger reach it
+/// over Bluetooth in Ledger Mode. Shown after the first wallet
 /// is added, and from How to connect.
 struct ConnectIntroView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var page = 0
 
-    private static let pageCount = 6
+    private static let pageCount = 5
 
     private var isLastPage: Bool { page == ConnectIntroView.pageCount - 1 }
 
@@ -31,41 +31,35 @@ struct ConnectIntroView: View {
     private var content: some View {
         VStack(spacing: 0) {
             TabView(selection: $page) {
-                IntroPage(title: "Your iPhone works as a Ledger",
-                          text: "NEAR apps already support Ledger. NEAR Signer stands in for one over Bluetooth, or through QR codes with the camera.") {
-                    LedgerStandInIllustration()
+                IntroPage(title: "Choose NEAR Signer",
+                          text: "On a NEAR website, tap Connect Wallet and pick NEAR Signer. It shows a code made for this phone.") {
+                    WalletPickerIllustration()
                 }
                 .tag(0)
 
-                IntroPage(title: "Choose Ledger",
-                          text: "On a NEAR website, tap Connect Wallet and pick Ledger. Use Chrome or Edge.") {
-                    WalletPickerIllustration()
+                IntroPage(title: "Scan the code",
+                          text: "Tap Scan Code and point this phone at the code. It keeps changing: that's normal. Hold steady until 100%.") {
+                    CameraScanIllustration()
                 }
                 .tag(1)
 
-                IntroPage(title: "Pick NEAR Signer",
-                          text: "Choose it in your browser's Bluetooth list. Keep this app open.") {
-                    BluetoothChooserIllustration()
+                IntroPage(title: "Check, then approve",
+                          text: "Make sure it's what you meant to do, then confirm with \(SecureKeyVault.biometryName).") {
+                    ApprovalIllustration()
                 }
                 .tag(2)
 
-                IntroPage(title: "Approve on your phone",
-                          text: "Check each request, then confirm with \(SecureKeyVault.biometryName).") {
-                    ApprovalIllustration()
+                IntroPage(title: "Show the answer back",
+                          text: "Turn this phone around to face the computer's camera. Its window closes by itself once it has read the code.") {
+                    AnswerCodeIllustration()
                 }
                 .tag(3)
 
-                IntroPage(title: "No Bluetooth? Use the camera",
-                          text: "Choose NEAR Signer on the website, or use the QR tool. The request appears as a loop of codes: tap Scan from computer and point this phone at them.") {
-                    CameraScanIllustration()
+                IntroPage(title: "Only got a Ledger option?",
+                          text: "Some apps only offer Ledger. Turn on Ledger Mode here, choose Ledger there, then pick NEAR Signer in the Bluetooth list.") {
+                    LedgerStandInIllustration()
                 }
                 .tag(4)
-
-                IntroPage(title: "Show the answer back",
-                          text: "After you approve, this phone shows one QR code (a short loop of them for a quantum-safe key). Hold it up to your computer's camera, or type or paste the letters under it.") {
-                    AnswerCodeIllustration()
-                }
-                .tag(5)
             }
             .tabViewStyle(.page(indexDisplayMode: .always))
             .indexViewStyle(.page(backgroundDisplayMode: .always))
@@ -303,7 +297,7 @@ private struct CameraScanIllustration: View {
                 AppMark(size: 72)
                 HStack(spacing: 6) {
                     Image(systemName: "qrcode.viewfinder")
-                    Text("Scan from computer")
+                    Text("Scan Code")
                 }
                 .font(.caption.weight(.semibold))
                 .padding(.horizontal, 10)

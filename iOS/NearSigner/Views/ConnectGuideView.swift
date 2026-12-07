@@ -21,33 +21,32 @@ struct ConnectGuideView: View {
         NavigationStack {
             List {
                 Section {
-                    GuideStep(number: 1, title: "Keep NEAR Signer open",
-                              text: "Your computer can find this phone only while the app is on screen.")
-                    GuideStep(number: 2, title: "On your computer, choose Ledger",
-                              text: "Open a NEAR website in Chrome or Edge, tap Connect Wallet and pick Ledger. NEAR Signer works as a Ledger, so you don't need a real one.")
-                    GuideStep(number: 3, title: "Choose \"NEAR Signer\"",
-                              text: "It appears in the list of Bluetooth devices. If you're asked to pair, check that the code matches on both screens.")
-                    GuideStep(number: 4, title: "Approve on this phone",
-                              text: "Check what you're signing, then confirm with Face ID.")
+                    GuideStep(number: 1, title: "Choose NEAR Signer on your computer",
+                              text: "On a NEAR website, tap Connect Wallet and pick NEAR Signer. It shows the request as a code that keeps changing.")
+                    GuideStep(number: 2, title: "Tap Scan Code",
+                              text: "Point this phone at the code until it reaches 100%. Check the request, then approve with Face ID.")
+                    GuideStep(number: 3, title: "Show the answer back",
+                              text: "Turn this phone around to face the computer's camera. If the camera doesn't work, type the letters under the code instead.")
                 } header: {
                     Text("Connect a Computer")
                 } footer: {
-                    Button("Show the walkthrough") { showIntro = true }
-                        .font(.footnote.weight(.semibold))
-                        .padding(.top, 4)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("The camera only takes pictures in, so the computer can't reach anything on this phone.")
+                        Button("Show the walkthrough") { showIntro = true }
+                            .font(.footnote.weight(.semibold))
+                    }
+                    .padding(.top, 4)
                 }
 
                 Section {
-                    GuideStep(number: 1, title: "Show the request as codes",
-                              text: "On your computer, choose \"NEAR Signer\" in a wallet list, or use the NEAR Signer QR tool or its web page. It shows the request as a loop of QR codes.")
-                    GuideStep(number: 2, title: "Tap Scan from computer",
-                              text: "Point this phone's camera at the codes until the request appears. Check it, then approve with Face ID.")
-                    GuideStep(number: 3, title: "Show the answer back",
-                              text: "The phone shows one QR code (a short loop of them for a quantum-safe key). Hold it up to your computer's camera, or type or paste the letters under it.")
+                    GuideStep(number: 1, title: "Turn on Ledger Mode",
+                              text: "For apps that only offer Ledger. Your computer can find this phone over Bluetooth while the app is on screen.")
+                    GuideStep(number: 2, title: "On your computer, choose Ledger",
+                              text: "Use Chrome or Edge, tap Connect Wallet and pick Ledger. NEAR Signer works as a Ledger, so you don't need a real one.")
+                    GuideStep(number: 3, title: "Choose \"NEAR Signer\"",
+                              text: "It appears in the list of Bluetooth devices. If you're asked to pair, check that the code matches on both screens.")
                 } header: {
-                    Text("Without Bluetooth")
-                } footer: {
-                    Text("The camera only takes pictures in, so the computer can't reach anything on this phone.")
+                    Text("Apps That Ask for a Ledger")
                 }
 
                 Section {

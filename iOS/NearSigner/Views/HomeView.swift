@@ -25,17 +25,34 @@ struct HomeView: View {
     var body: some View {
         NavigationStack {
             List {
+                // The camera first: it needs no radio (README "Camera transfer").
                 Section {
-                    ConnectionCard(state: model.connection,
-                                   showGuide: { sheet = .guide },
-                                   enableBluetooth: { model.setBluetoothEnabled(true) })
-                    // Always offered, as its own row: it is how people who keep Bluetooth off use
-                    // the app (README "Camera transfer").
-                    Button {
+                    ScanCard(showGuide: { sheet = .guide }) {
                         model.startCameraTransfer()
                         sheet = .scan
-                    } label: {
-                        Label("Scan from computer", systemImage: "qrcode.viewfinder")
+                    }
+                }
+
+                // Ledger Mode: Bluetooth, for apps that offer only a Ledger.
+                Section {
+                    Toggle(isOn: Binding(get: { model.bluetoothEnabled },
+                                         set: { on in withAnimation(.signer) { model.setBluetoothEnabled(on) } })) {
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Ledger Mode")
+                                Text("For apps that ask for a Ledger")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } icon: {
+                            Image(systemName: "antenna.radiowaves.left.and.right")
+                        }
+                    }
+                    if model.bluetoothEnabled {
+                        ConnectionCard(state: model.connection,
+                                       showGuide: { sheet = .guide },
+                                       enableBluetooth: { model.setBluetoothEnabled(true) })
+                            .transition(.move(edge: .top).combined(with: .opacity))
                     }
                 }
 
@@ -112,12 +129,14 @@ struct HomeView: View {
                     }
                     .accessibilityLabel(model.securityComplete ? "Security: all set" : "Security: needs attention")
 
-                    Button {
-                        sheet = .guide
-                    } label: {
-                        ConnectionIcon(state: model.connection)
+                    if model.bluetoothEnabled {
+                        Button {
+                            sheet = .guide
+                        } label: {
+                            ConnectionIcon(state: model.connection)
+                        }
+                        .accessibilityLabel(model.connection.title)
                     }
-                    .accessibilityLabel(model.connection.title)
                 }
             }
             .onChange(of: model.showConnectIntro, initial: true) { _, show in
@@ -158,11 +177,11 @@ extension ConnectionState {
     var title: String {
         switch self {
         case .starting: return "Starting…"
-        case .disabled: return "Bluetooth is off in NEAR Signer"
+        case .disabled: return "Ledger Mode is off"
         case .needsPermission: return "Allow Bluetooth"
         case .bluetoothOff: return "Bluetooth is off"
         case .unsupported: return "Bluetooth unavailable"
-        case .waiting: return "Ready to connect"
+        case .waiting: return "Waiting for a Ledger app"
         case let .connected(count): return count == 1 ? "Computer connected" : "\(count) computers connected"
         case let .simulator(count): return count == 0 ? "Simulator mode" : "Test host connected"
         case .failed: return "Bluetooth problem"
@@ -172,11 +191,11 @@ extension ConnectionState {
     var message: String {
         switch self {
         case .starting: return "Getting Bluetooth ready."
-        case .disabled: return "Computers can't reach this phone until you turn it on."
+        case .disabled: return "Apps that ask for a Ledger can't reach this phone until you turn it on."
         case .needsPermission: return "NEAR Signer uses Bluetooth to talk to your computer."
         case .bluetoothOff: return "Turn on Bluetooth in Control Center. It works in Airplane Mode too."
         case .unsupported: return "This device can't act as a Bluetooth accessory."
-        case .waiting: return "On your computer, open a NEAR app and choose Ledger. Keep this screen open."
+        case .waiting: return "On your computer, choose Ledger in the app, then NEAR Signer in the Bluetooth list. Keep this screen open."
         case .connected: return "Requests to sign will appear here."
         case .simulator: return "The Simulator has no Bluetooth. Test hosts on this Mac connect to 127.0.0.1:9999."
         case let .failed(message): return message
@@ -262,6 +281,49 @@ struct ConnectionCard: View {
         default:
             EmptyView()
         }
+    }
+}
+
+// MARK: - Scan
+
+/// The home screen's first card: what to do on the computer, and one big button.
+struct ScanCard: View {
+    let showGuide: () -> Void
+    let scan: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 14) {
+                Image(systemName: "qrcode.viewfinder")
+                    .font(.title2)
+                    .foregroundStyle(Color.accentColor)
+                    .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+                    .frame(width: 48, height: 48)
+                    .background(Color.accentColor.opacity(0.14), in: Circle())
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Ready when your computer is")
+                        .font(.headline)
+                    Text("On your computer, choose NEAR Signer when you connect a wallet. Then scan its code.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Button(action: scan) {
+                Label("Scan Code", systemImage: "camera.viewfinder")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+            }
+            .prominentActionStyle()
+            .controlSize(.large)
+            .buttonBorderShape(.capsule)
+            Button("How it works", action: showGuide)
+                .font(.subheadline)
+                .frame(maxWidth: .infinity)
+                .buttonStyle(.borderless)
+        }
+        .padding(.vertical, 6)
     }
 }
 

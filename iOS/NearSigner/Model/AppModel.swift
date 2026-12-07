@@ -122,7 +122,9 @@ final class AppModel {
     init() {
         defaults.register(defaults: [
             "appearance": AppAppearance.system.rawValue,
-            "bluetoothEnabled": true,
+            // Ledger mode: Bluetooth for apps that ask for a Ledger. Off until turned on; the
+            // camera transfer needs no radio.
+            "bluetoothEnabled": false,
             "requirePairing": true,
             "autoSharePublicKeys": true,
             "appLock": true,
@@ -820,10 +822,9 @@ final class AppModel {
         switch result {
         case let .success(data):
             cameraTransfer = .response(OpticalResponse(sessionId: sessionId, status: .ok, result: data))
-        case .failure(.userRejected):
-            // Whoever rejected it is at the computer; the last-result card says so.
-            cameraTransfer = nil
         case let .failure(status):
+            // Declined too: its code tells the computer, which then closes its window calmly
+            // instead of waiting for an answer.
             cameraTransfer = .response(OpticalResponse(sessionId: sessionId, status: status, result: Data()))
         }
     }
