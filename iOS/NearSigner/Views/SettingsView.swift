@@ -103,7 +103,9 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
-            .sheet(isPresented: $showGuide) { ConnectGuideView() }
+            .sheet(isPresented: $showGuide) {
+                ConnectGuideView(ledgerMode: Binding(get: { model.bluetoothEnabled }, set: { model.setBluetoothEnabled($0) }))
+            }
             .sheet(isPresented: $showWallets) { WalletsView(model: model) }
             .alert("Remove all wallets?", isPresented: $confirmErase) {
                 Button("Remove all", role: .destructive) { Task { await model.removeAllWallets() } }

@@ -131,7 +131,7 @@ private struct LedgerModeSheet: View {
                     VStack(spacing: 12) {
                         Text("Only got a Ledger option?")
                             .font(.title2.bold())
-                        Text("Some apps only offer Ledger. Turn on Ledger Mode on this phone's home screen, choose Ledger in the app, then pick NEAR Signer in the Bluetooth list.")
+                        Text("Some apps only offer Ledger. Turn on Ledger Mode in How to connect or Settings › Connection, choose Ledger in the app, then pick NEAR Signer in the Bluetooth list.")
                             .font(.body)
                             .foregroundStyle(.secondary)
                     }

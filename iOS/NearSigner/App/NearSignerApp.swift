@@ -109,7 +109,7 @@ struct MainTabView: View {
     var body: some View {
         TabView {
             HomeView(model: model)
-                .tabItem { Label("Accounts", systemImage: "person.crop.circle") }
+                .tabItem { Label("Home", systemImage: "house") }
             HistoryView(model: model)
                 .tabItem { Label("History", systemImage: "clock") }
             SettingsView(model: model)

@@ -31,6 +31,24 @@ struct HomeView: View {
     var body: some View {
         NavigationStack {
             List {
+                // The wallet's name is the title and the wallet switcher: a large title can't
+                // carry a menu on iOS 26, so this header draws it.
+                Section {} header: {
+                    WalletTitleMenu(model: model, manage: { sheet = .wallets })
+                }
+
+                // What's left of the security checklist, in words; gone once it's all done.
+                if !model.securityComplete {
+                    Section {
+                        Button {
+                            sheet = .security
+                        } label: {
+                            SecurityReminderRow(stepsLeft: model.securityItems.filter { !$0.done }.count)
+                        }
+                        .foregroundStyle(.primary)
+                    }
+                }
+
                 // The camera first: it needs no radio (README "Camera transfer").
                 Section {
                     ScanCard(showGuide: { sheet = .guide }) {
@@ -39,27 +57,17 @@ struct HomeView: View {
                     }
                 }
 
-                // Ledger Mode: Bluetooth, for apps that offer only a Ledger.
-                Section {
-                    Toggle(isOn: Binding(get: { model.bluetoothEnabled },
-                                         set: { on in withSignerAnimation(reduceMotion) { model.setBluetoothEnabled(on) } })) {
-                        Label {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Ledger Mode")
-                                Text("For apps that ask for a Ledger")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
-                        } icon: {
-                            Image(systemName: "antenna.radiowaves.left.and.right")
-                        }
-                    }
-                    if model.bluetoothEnabled {
+                // Ledger Mode is turned on from How to connect or Settings; here only while it's on.
+                if model.bluetoothEnabled {
+                    Section {
                         ConnectionCard(state: model.connection,
                                        showGuide: { sheet = .guide },
                                        enableBluetooth: { model.setBluetoothEnabled(true) })
-                            .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                        Button("Turn Off Ledger Mode") { setLedgerMode(false) }
+                    } header: {
+                        Text("Ledger Mode")
                     }
+                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                 }
 
                 if let result = model.lastResult {
@@ -67,6 +75,14 @@ struct HomeView: View {
                         NavigationLink(value: RecordLink(id: result.id)) {
                             LastResultRow(record: result, onDismiss: { model.dismissLastResult() })
                         }
+                    }
+                } else if let last = model.history.first {
+                    Section {
+                        NavigationLink(value: RecordLink(id: last.id)) {
+                            HistoryRow(record: last, accountName: model.accountLabel(for: last))
+                        }
+                    } header: {
+                        Text("Last request")
                     }
                 }
 
@@ -89,7 +105,7 @@ struct HomeView: View {
                     if model.accounts.isEmpty {
                         Text("Add Account 1 to see its address. You'll confirm with \(confirmWith).")
                     } else if model.wallets.wallets.count > 1 {
-                        Text("Computers connect to \(model.activeWallet?.name ?? "this wallet"). Tap the wallet button to switch.")
+                        Text("Computers connect to \(model.activeWallet?.name ?? "this wallet"). Tap the wallet name to switch.")
                     }
                 }
 
@@ -117,34 +133,9 @@ struct HomeView: View {
                     HistoryDetailView(model: model, record: record)
                 }
             }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        sheet = .wallets
-                    } label: {
-                        Image(systemName: "wallet.pass")
-                    }
-                    .accessibilityLabel("Wallets")
-                }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        sheet = .security
-                    } label: {
-                        Image(systemName: model.securityComplete ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
-                            .foregroundStyle(model.securityComplete ? Color.green : Color.orange)
-                    }
-                    .accessibilityLabel(model.securityComplete ? "Security: all set" : "Security: needs attention")
-
-                    if model.bluetoothEnabled {
-                        Button {
-                            sheet = .guide
-                        } label: {
-                            ConnectionIcon(state: model.connection)
-                        }
-                        .accessibilityLabel(model.connection.title)
-                    }
-                }
-            }
+            // The header above is the title; the bar stays hidden here and appears on the
+            // screens pushed from it.
+            .toolbar(.hidden, for: .navigationBar)
             .onChange(of: model.showConnectIntro, initial: true) { _, show in
                 guard show else { return }
                 model.showConnectIntro = false
@@ -157,7 +148,7 @@ struct HomeView: View {
                 case .wallets:
                     WalletsView(model: model)
                 case .guide:
-                    ConnectGuideView()
+                    ConnectGuideView(ledgerMode: ledgerModeBinding)
                 case .intro:
                     ConnectIntroView()
                 case .scan:
@@ -174,6 +165,91 @@ struct HomeView: View {
                 }
             }
         }
+    }
+}
+
+extension HomeView {
+    private func setLedgerMode(_ on: Bool) {
+        withSignerAnimation(reduceMotion) { model.setBluetoothEnabled(on) }
+    }
+
+    private var ledgerModeBinding: Binding<Bool> {
+        Binding(get: { model.bluetoothEnabled }, set: { setLedgerMode($0) })
+    }
+}
+
+/// The home screen's title, "Wallet 1 ⌄": tapping it lists the wallets to switch to.
+struct WalletTitleMenu: View {
+    let model: AppModel
+    let manage: () -> Void
+
+    var body: some View {
+        Menu {
+            ForEach(model.wallets.wallets) { wallet in
+                Button {
+                    model.setActiveWallet(wallet.id)
+                } label: {
+                    if wallet.id == model.activeWallet?.id {
+                        Label(wallet.name, systemImage: "checkmark")
+                    } else {
+                        Text(wallet.name)
+                    }
+                }
+            }
+            Divider()
+            Button(action: manage) {
+                Label("Manage Wallets…", systemImage: "wallet.pass")
+            }
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(model.activeWallet?.name ?? "NEAR Signer")
+                    .font(.largeTitle.bold())
+                    .lineLimit(2)
+                Image(systemName: "chevron.down")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
+            .foregroundStyle(.primary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        // Black like a title, not tinted like a button; level with where the system draws one.
+        .tint(.primary)
+        .textCase(nil)
+        .padding(.leading, -20)
+        .padding(.bottom, -8)
+        .accessibilityLabel("\(model.activeWallet?.name ?? "NEAR Signer"), wallet")
+        .accessibilityHint("Switches between wallets.")
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// Home's reminder of the security checklist: what's left, in one line.
+struct SecurityReminderRow: View {
+    let stepsLeft: Int
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .font(.title3)
+                .foregroundStyle(.orange)
+                .frame(width: 32)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Finish securing your wallet")
+                    .font(.subheadline.weight(.semibold))
+                Text(stepsLeft == 1 ? "1 step left" : "\(stepsLeft) steps left")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Opens the security checklist.")
     }
 }
 
@@ -297,25 +373,16 @@ struct ConnectionCard: View {
 struct ScanCard: View {
     let showGuide: () -> Void
     let scan: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 14) {
-                Image(systemName: "qrcode.viewfinder")
-                    .font(.title2)
-                    .foregroundStyle(Color.accentColor)
-                    .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
-                    .frame(width: 48, height: 48)
-                    .background(Color.accentColor.opacity(0.14), in: Circle())
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Ready when your computer is")
-                        .font(.headline)
-                    Text("On your computer, choose NEAR Signer when you connect a wallet. Then scan its code.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Connect your computer")
+                    .font(.headline)
+                Text("Choose NEAR Signer on the website, then scan its code.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Button(action: scan) {
                 Label("Scan Code", systemImage: "camera.viewfinder")
@@ -406,17 +473,22 @@ struct AccountRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(account.name)
                     .font(.body.weight(.semibold))
-                if let accountId = account.accountId {
-                    Text(accountId)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                } else {
-                    Text(account.shortAddress)
-                        .font(.footnote.monospaced())
-                        .foregroundStyle(.secondary)
+                // The kind first, so a renamed account still says what it is.
+                HStack(spacing: 4) {
+                    Text(account.keyType == .mlDsa65 ? "Quantum-safe" : "Classic")
+                    Text("·")
+                        .accessibilityHidden(true)
+                    if let accountId = account.accountId {
+                        Text(accountId)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        Text(account.shortAddress)
+                            .monospaced()
+                    }
                 }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
             }
         }
         .padding(.vertical, 2)

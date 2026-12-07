@@ -2,6 +2,8 @@ import SwiftUI
 
 /// Plain-language steps for connecting a computer, with the command-line details tucked away.
 struct ConnectGuideView: View {
+    /// Ledger Mode's switch, shown with its step; nil where the guide can't change it.
+    var ledgerMode: Binding<Bool>?
     @Environment(\.dismiss) private var dismiss
     @State private var showIntro = false
 
@@ -40,7 +42,14 @@ struct ConnectGuideView: View {
 
                 Section {
                     GuideStep(number: 1, title: "Turn on Ledger Mode",
-                              text: "It's on this phone's home screen. Your computer can find this phone over Bluetooth while the app is on screen.")
+                              text: ledgerMode == nil
+                                  ? "It's in Settings › Connection. Your computer can find this phone over Bluetooth while the app is on screen."
+                                  : "Use the switch below, or Settings › Connection. Your computer can find this phone over Bluetooth while the app is on screen.")
+                    if let ledgerMode {
+                        Toggle(isOn: ledgerMode) {
+                            Label("Ledger Mode", systemImage: "antenna.radiowaves.left.and.right")
+                        }
+                    }
                     GuideStep(number: 2, title: "On your computer, choose Ledger",
                               text: "Use Chrome or Edge, click Connect Wallet and pick Ledger. NEAR Signer works as a Ledger, so you don't need a real one.")
                     GuideStep(number: 3, title: "Choose \"NEAR Signer\"",

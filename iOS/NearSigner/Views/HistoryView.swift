@@ -107,7 +107,8 @@ struct HistoryView: View {
     }
 }
 
-private struct HistoryRow: View {
+/// One history entry: also Home's "Last request".
+struct HistoryRow: View {
     let record: HistoryRecord
     let accountName: String?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize

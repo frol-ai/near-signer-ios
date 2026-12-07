@@ -42,11 +42,15 @@ The app is built for people who are not developers:
   phone to the computer's camera. A link on the last page, "Only got a Ledger option?", explains
   Ledger Mode for apps that offer only a Ledger. How to connect (on the home screen and in
   Settings) lists the same steps and can show the walkthrough again.
-- **Camera first, Ledger Mode for the rest.** The home screen opens on "Ready when your computer
-  is" and one Scan Code button. Bluetooth is Ledger Mode, a switch under it, off until turned on;
-  with it on, the connection shows as one icon and one sentence, with a button for the next step
-  (allow access, how to connect). If camera access is off, Scan Code opens on a full screen that
-  says so and has one Open Settings button.
+- **Camera first, Ledger Mode for the rest.** The home screen's title is the wallet's name, and
+  tapping it ("Wallet 1 ⌄") switches wallets. Under it, while the security checklist is unfinished,
+  one row says how many steps are left ("Finish securing your wallet · 2 steps left"). Then
+  "Connect your computer" with one Scan Code button, the last request (open it for its details),
+  and the accounts, each marked Classic or Quantum-safe. Bluetooth is Ledger Mode, off until
+  turned on in How to connect or Settings › Connection; only while it's on does the home screen
+  show it, as one icon and one sentence with a button for the next step (allow access, how to
+  connect) and Turn Off Ledger Mode. If camera access is off, Scan Code opens on a full screen
+  that says so and has one Open Settings button.
 - **Plain language first.** Derivation
   paths, hashes and protocol details sit behind "Advanced" and "Technical details".
 - **Values leave by QR code.** Touch and hold any value (account ids, hashes, signatures,
@@ -422,7 +426,7 @@ it on a Mac through Universal Clipboard).
 ## Wallets and accounts
 
 - **Wallets.** Each recovery phrase, imported private key or phone-only key is a wallet with
-  its own accounts. The wallet button on the home screen switches between them and adds new ones.
+  its own accounts. The wallet name at the top of the home screen switches between them; Manage Wallets adds new ones.
   The same secret cannot be added twice.
 - **Quantum-safe accounts.** A recovery phrase gives two accounts at once: **Account 1**
   (ed25519) and **Quantum-safe account 1** (ML-DSA-65), both at `m/44'/397'/0'/0'/1'`, in the two
@@ -671,12 +675,12 @@ node host/optical/near-signer-qr.mjs sign-tx --tx <base64>     # for real: shows
    (**Create a new wallet** walks through the backup check: three words to pick.)
 4. In the Simulator menu choose **Features › Face ID › Enrolled**. When a Face ID prompt appears,
    choose **Features › Face ID › Matching Face**.
-5. Try the UI on its own: **Accounts › Simulate a request** (Debug builds only) sends a USDC
+5. Try the UI on its own: **Home › Simulate a request** (Debug builds only) sends a USDC
    transfer, a NEAR Intents swap, a DAO proposal, a DAO vote or a NEAR transfer.
    **Add account** creates Account 2. **Features › Toggle Appearance** (⇧⌘A) switches the
    Simulator between light and dark; Settings › Appearance overrides it inside the app.
 6. Drive it from the Mac. The Simulator has no Bluetooth, so Simulator builds listen on
-   `127.0.0.1:9999` (the home screen shows "Simulator mode"):
+   `127.0.0.1:9999` (with Ledger Mode on, the home screen shows "Simulator mode"):
 
    ```bash
    python3 host/python/near_signer_host.py pubkey
@@ -698,8 +702,8 @@ node host/optical/near-signer-qr.mjs sign-tx --tx <base64>     # for real: shows
    bundle id from `com.example.near-signer` to something unique.
 2. Turn on Developer Mode on the phone (**Settings › Privacy & Security**), then run the app from
    Xcode. The phone must have a passcode.
-3. Create or restore a wallet. For Bluetooth, turn on Ledger Mode on the home screen (it is off
-   until then) and keep the app open: Bluetooth stops in the background.
+3. Create or restore a wallet. For Bluetooth, turn on Ledger Mode in How to connect or Settings ›
+   Connection (it is off until then) and keep the app open: Bluetooth stops in the background.
 
 **Bluetooth with near-cli-rs** (macOS: allow Bluetooth for your terminal app when asked):
 
