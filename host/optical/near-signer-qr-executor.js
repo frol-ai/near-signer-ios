@@ -13787,348 +13787,13 @@ function scanVideo(video, onCodes, every = 150) {
     };
 }
 
-// ---- executor/ble.js
-// NEAR Signer over Bluetooth, for the near-connect executor: Web Bluetooth against the phone's
-// Ledger Nano X emulation (README.md "Protocol"). The phone advertises the Nano X service and
-// speaks the NEAR Ledger app's APDUs, so this is the Ledger protocol with one bit added (the
-// key type, below): Ledger framing on the GATT characteristics, standard 250-byte chunks for
-// signing, the Ledger app's status words. The answers are typed by their length, as the camera transfer's are: a 32-byte
-// ed25519 or 1952-byte ML-DSA-65 key, a 64-byte ed25519 or 3309-byte ML-DSA-65 signature. Fast
-// mode (the `80 20` capabilities, extended APDUs, unacknowledged writes) is not used: a request
-// big enough to need it is better off as QR codes, and near-signer-host has it for the terminal.
-//
-// Ported from near-connect's own Ledger executor (github.com/near/near-connect-ledger: the
-// functions transportConnect, bleExchange, getPublicKey and sign), which host/compat/ runs against
-// the simulator; this is the Bluetooth part alone, with no USB, HID or app opening, and the device
-// chooser asks for the Nano X service only. A plain script like executor/main.js:
-// scripts/build-optical-executor.mjs bundles it after optical.mjs, whose pathBytes and
-// statusMessage it uses, and host/optical/test_ble.mjs runs it in Node against
-// near-signer-sim --ble-packets through a fake navigator.bluetooth.
-//
-// The one thing added to the Ledger app's commands: P1's bit 0x40 asks for the ML-DSA-65 key at
-// the path instead of the ed25519 one (the two trees of the recovery phrase share their paths,
-// NEP-649), on get public key and on every chunk of a signing request. Without it the commands
-// are a Ledger's, byte for byte.
-//
-// What main.js uses: bleAvailable(), bleConnect({ onStatus }) for a link, bleRequest(link,
-// { kind, path, keyType, payload, onProgress }) for the answer bytes, link.disconnect(), and
-// BleStatusError (the phone's verdict, with the status word) to tell it from a link that failed.
-
-/* exported bleAvailable, bleConnect, bleRequest, BleStatusError */
-
-const BLE_SERVICE = "13d63400-2c97-0004-0000-4c6564676572";
-const BLE_NOTIFY = "13d63400-2c97-0004-0001-4c6564676572";
-const BLE_WRITE = "13d63400-2c97-0004-0002-4c6564676572";
-/// Answered with `08 00 00 00 01 <packet size>`: the most bytes one packet may carry.
-const BLE_MTU_PROBE = Uint8Array.of(0x08, 0, 0, 0, 0);
-const BLE_DEFAULT_MTU = 20;
-const BLE_DATA_TAG = 0x05;
-const BLE_PROBE_TIMEOUT = 5000;
-
-const APDU_CLA = 0x80;
-const APDU_INS = { version: 0x06, publicKey: 0x04, transaction: 0x02, nep413: 0x07, nep366: 0x08 };
-/// P2 of the NEAR app's commands: "W", as near-connect and near-ledger-rs send it.
-const APDU_NETWORK = 0x57;
-const APDU_CHUNK = 250;
-const APDU_P1_LAST = 0x80;
-/// P1's bit for the ML-DSA-65 tree, next to `00`/`01` (display/silent) of get public key and
-/// `00`/`80` (more/last) of the signing chunks.
-const APDU_P1_ML_DSA_65 = 0x40;
-const STATUS_OK = 0x9000;
-
-const KEY_LENGTHS = [32, 1952];
-const SIGNATURE_LENGTHS = [64, 3309];
-
-/// An answer other than 9000 from the phone: `status` is the word, the message its meaning, with
-/// the same words the camera transfer uses for the same status.
-class BleStatusError extends Error {
-    constructor(status) {
-        super(`NEAR Signer: ${statusMessage(status)}`);
-        this.name = "BleStatusError";
-        this.status = status;
-    }
-}
-
-/// Whether this browser has Web Bluetooth at all (Chrome, Edge and their relatives; Safari and
-/// Firefox have none). near-connect lets the executor's iframe use it when the manifest says
-/// "bluetooth": true under permissions; without that, the device chooser throws a SecurityError,
-/// which bleConnect turns into words.
-function bleAvailable() {
-    return typeof navigator !== "undefined" && Boolean(navigator.bluetooth);
-}
-
-/// The Ledger framing of one message: `05 | seq u16 BE | data`, the first packet with the
-/// message's length as u16 BE after the sequence number, each packet at most `mtu` bytes. An
-/// empty message is one packet of its header.
-function blePackets(message, mtu) {
-    const packets = [];
-    let offset = 0;
-    for (let seq = 0; offset < message.length || seq === 0; seq++) {
-        const header = seq === 0 ? 5 : 3;
-        const take = Math.min(message.length - offset, mtu - header);
-        const packet = new Uint8Array(header + take);
-        packet[0] = BLE_DATA_TAG;
-        packet[1] = seq >> 8;
-        packet[2] = seq & 0xff;
-        if (seq === 0) {
-            packet[3] = message.length >> 8;
-            packet[4] = message.length & 0xff;
-        }
-        packet.set(message.subarray(offset, offset + take), header);
-        offset += take;
-        packets.push(packet);
-    }
-    return packets;
-}
-
-/// The other direction: packets in, the message out once it is whole. Packets with another tag
-/// (a late answer to the probe) are ignored; a sequence number out of order is an error, as the
-/// link has lost a packet then.
-class BleReassembler {
-    constructor() {
-        this.reset();
-    }
-
-    reset() {
-        this.message = null;
-        this.offset = 0;
-        this.seq = 0;
-    }
-
-    /// The whole message after this packet, or null while more are needed.
-    feed(packet) {
-        if (packet.length < 3 || packet[0] !== BLE_DATA_TAG) return null;
-        const seq = (packet[1] << 8) | packet[2];
-        if (seq !== this.seq) {
-            const expected = this.seq;
-            this.reset();
-            throw new Error(`Bluetooth packet ${seq} arrived out of order (expected ${expected}).`);
-        }
-        let start = 3;
-        if (seq === 0) {
-            if (packet.length < 5) throw new Error("Bluetooth packet too short.");
-            this.message = new Uint8Array((packet[3] << 8) | packet[4]);
-            this.offset = 0;
-            start = 5;
-        }
-        const take = Math.min(this.message.length - this.offset, packet.length - start);
-        this.message.set(packet.subarray(start, start + take), this.offset);
-        this.offset += take;
-        this.seq += 1;
-        if (this.offset < this.message.length) return null;
-        const message = this.message;
-        this.reset();
-        return message;
-    }
-}
-
-/// The chooser's refusal in words: cancelled, nothing to choose, or not allowed here.
-function chooserError(error) {
-    const why = error instanceof Error ? error.message : String(error);
-    if (error?.name === "NotFoundError") {
-        return "No phone chosen. Open NEAR Signer on the iPhone, with Bluetooth on, and choose it in the browser's list.";
-    }
-    if (error?.name === "SecurityError" && /polic|disallowed|not allowed/i.test(why)) {
-        return 'Bluetooth is not allowed here: this wallet\'s manifest needs "bluetooth": true under permissions. Use the camera instead.';
-    }
-    return `Bluetooth: ${why}`;
-}
-
-/// Connects to the phone: the browser's device chooser (Web Bluetooth shows it only from a click),
-/// the GATT server, the Nano X service's characteristics, notifications, and the MTU probe.
-/// Resolves with a link: `exchange(apdu)` sends one APDU and resolves with the whole answer
-/// (data and status word), `disconnect()` ends it, `name` and `mtu` say what was found. `onStatus`
-/// hears what is happening, in words for the screen. Rejects with the reason in words when the
-/// chooser was cancelled, the device is not a NEAR Signer, or the phone does not answer.
-async function bleConnect({ onStatus = () => {} } = {}) {
-    if (!bleAvailable()) throw new Error("This browser has no Web Bluetooth. Use the camera instead.");
-    let device;
-    try {
-        device = await navigator.bluetooth.requestDevice({ filters: [{ services: [BLE_SERVICE] }] });
-    } catch (error) {
-        throw new Error(chooserError(error), { cause: error });
-    }
-    const name = device.name || "the phone";
-    onStatus(`Connecting to ${name}…`);
-
-    // Packets arrive as notifications; an exchange takes them one at a time, so none is lost
-    // when the phone answers faster than the reassembly runs. A disconnect ends the wait.
-    const queue = [];
-    let waiting = null;
-    let gone = null;
-    const onPacket = (event) => {
-        const value = event.target.value;
-        const packet = new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();
-        if (waiting) {
-            const { resolve } = waiting;
-            waiting = null;
-            resolve(packet);
-        } else {
-            queue.push(packet);
-        }
-    };
-    const nextPacket = () => {
-        if (queue.length > 0) return Promise.resolve(queue.shift());
-        if (gone) return Promise.reject(gone);
-        return new Promise((resolve, reject) => {
-            waiting = { resolve, reject };
-        });
-    };
-    const onDisconnected = () => {
-        gone = new Error("The phone disconnected. Keep NEAR Signer open on it and connect again.");
-        if (waiting) {
-            const { reject } = waiting;
-            waiting = null;
-            reject(gone);
-        }
-    };
-
-    let notify = null;
-    let write = null;
-    const disconnect = () => {
-        device.removeEventListener("gattserverdisconnected", onDisconnected);
-        if (notify) {
-            notify.removeEventListener("characteristicvaluechanged", onPacket);
-            notify.stopNotifications().catch(() => {});
-        }
-        if (device.gatt.connected) device.gatt.disconnect();
-        if (!gone) gone = new Error("The Bluetooth link was closed.");
-    };
-
-    try {
-        device.addEventListener("gattserverdisconnected", onDisconnected);
-        const server = await device.gatt.connect();
-        const service = await server.getPrimaryService(BLE_SERVICE);
-        const characteristics = await service.getCharacteristics();
-        const find = (uuid) => characteristics.find((c) => c.uuid.toLowerCase() === uuid) ?? null;
-        write = find(BLE_WRITE);
-        notify = find(BLE_NOTIFY);
-        if (!write || !notify) throw new Error(`${name} does not speak the Ledger protocol.`);
-        notify.addEventListener("characteristicvaluechanged", onPacket);
-        await notify.startNotifications();
-        const writePacket = (packet) =>
-            typeof write.writeValueWithResponse === "function"
-                ? write.writeValueWithResponse(packet)
-                : write.writeValue(packet);
-
-        // The MTU probe: the phone says how long a packet may be; without an answer, the
-        // smallest size every device takes.
-        await writePacket(BLE_MTU_PROBE);
-        const reply = await withTimeout(nextPacket(), BLE_PROBE_TIMEOUT, `${name} does not answer.`);
-        const mtu = reply[0] === 0x08 && reply.length > 5 && reply[5] > 5 ? reply[5] : BLE_DEFAULT_MTU;
-
-        const exchange = async (apdu) => {
-            if (gone) throw gone;
-            for (const packet of blePackets(apdu, mtu)) await writePacket(packet);
-            const reassembler = new BleReassembler();
-            for (;;) {
-                const message = reassembler.feed(await nextPacket());
-                if (message) return message;
-            }
-        };
-        return { device, name, mtu, exchange, disconnect };
-    } catch (error) {
-        disconnect();
-        throw error;
-    }
-}
-
-function withTimeout(promise, ms, message) {
-    let timer;
-    return Promise.race([
-        promise,
-        new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new Error(message)), ms);
-        }),
-    ]).finally(() => clearTimeout(timer));
-}
-
-/// One command: `CLA INS P1 P2 Lc data`, the answer's data without the status word, or a
-/// BleStatusError for any status but 9000.
-async function bleSend(link, ins, p1, p2, data = new Uint8Array(0)) {
-    const apdu = new Uint8Array(5 + data.length);
-    apdu.set([APDU_CLA, ins, p1, p2, data.length]);
-    apdu.set(data, 5);
-    const response = await link.exchange(apdu);
-    if (response.length < 2) throw new Error("The phone's answer is too short to hold a status word.");
-    const status = (response[response.length - 2] << 8) | response[response.length - 1];
-    if (status !== STATUS_OK) throw new BleStatusError(status);
-    return response.subarray(0, response.length - 2);
-}
-
-/// `80 06`: "2.4.3", what the phone reports so that every host enables every feature.
-async function bleGetVersion(link) {
-    const version = await bleSend(link, APDU_INS.version, 0, 0);
-    if (version.length < 3) throw new Error("The phone's version answer is too short.");
-    return `${version[0]}.${version[1]}.${version[2]}`;
-}
-
-/// The tree `keyType` names, as P1's bit: "ml-dsa-65" sets it, "ed25519" leaves P1 a Ledger's.
-function keyTypeBit(keyType) {
-    if (keyType === "ml-dsa-65") return APDU_P1_ML_DSA_65;
-    if (keyType === "ed25519") return 0;
-    throw new Error(`Unknown key type: ${keyType}`);
-}
-
-/// `80 04` with P1 `00` (`40` for the ML-DSA-65 key): the phone shows the address and asks
-/// before sharing it. The key as raw bytes, 32 (ed25519) or 1952 (ML-DSA-65).
-async function bleGetPublicKey(link, path, keyType = "ed25519") {
-    const key = await bleSend(link, APDU_INS.publicKey, keyTypeBit(keyType), APDU_NETWORK, pathBytes(path));
-    if (!KEY_LENGTHS.includes(key.length)) {
-        throw new Error(`The phone answered with ${key.length} bytes, which is not a public key.`);
-    }
-    return key;
-}
-
-/// `80 02`, `80 07` or `80 08` by `kind` (transaction, nep413, nep366): the path and the payload,
-/// in chunks of 250 bytes, P1 `80` on the last, which the phone answers with the signature once
-/// the person approved: 64 bytes (ed25519) or 3309 (ML-DSA-65). Every chunk carries the key
-/// type's bit (`40`/`C0` for ML-DSA-65). `onProgress(sent, total)` after each chunk.
-async function bleSign(link, kind, path, payload, { keyType = "ed25519", onProgress = () => {} } = {}) {
-    const ins = APDU_INS[kind];
-    if (!ins || kind === "publicKey" || kind === "version") throw new Error(`Not a signing request: ${kind}`);
-    const tree = keyTypeBit(keyType);
-    const data = new Uint8Array(20 + payload.length);
-    data.set(pathBytes(path));
-    data.set(payload, 20);
-    const total = Math.ceil(data.length / APDU_CHUNK);
-    let result = null;
-    for (let i = 0; i < total; i++) {
-        const last = i === total - 1;
-        result = await bleSend(
-            link,
-            ins,
-            tree | (last ? APDU_P1_LAST : 0),
-            APDU_NETWORK,
-            data.subarray(i * APDU_CHUNK, (i + 1) * APDU_CHUNK),
-        );
-        onProgress(i + 1, total);
-    }
-    if (!SIGNATURE_LENGTHS.includes(result.length)) {
-        throw new Error(`The phone answered with ${result.length} bytes, which is not a signature.`);
-    }
-    return result;
-}
-
-/// The request the camera transfer would carry, over the link instead: the public key for
-/// `publicKey`, the signature for the other kinds, from the `keyType` tree ("ed25519", the
-/// default, or "ml-dsa-65"). Get version goes first, as every host sends it: it confirms the link
-/// speaks the NEAR app before the phone is asked anything.
-async function bleRequest(link, { kind, path, keyType = "ed25519", payload = new Uint8Array(0), onProgress }) {
-    await bleGetVersion(link);
-    return kind === "publicKey"
-        ? bleGetPublicKey(link, path, keyType)
-        : bleSign(link, kind, path, payload, { keyType, onProgress });
-}
-
 // ---- executor/main.js
 // NEAR Signer executor for near-connect: the request goes to the phone as a loop of QR codes and
 // the answer comes back as one QR code, or as a loop of codes when it is longer than one holds
-// (see README.md "Camera transfer"); or, in a browser with Web Bluetooth, both go over Bluetooth
-// to the phone's Ledger Nano X emulation (README.md "Protocol", ble.js here). The camera needs no
-// radio: the phone's camera is the only input, and a camera on this side (live, or a photo taken
-// in place on a phone or tablet), or typing, the way back. Each request screen offers the other
-// way, and the executor remembers the choice.
+// (see README.md "Camera transfer"). It needs no radio: the phone's camera is the only input, and
+// a camera on this side (live, or a photo taken in place on a phone or tablet), or typing, the way
+// back. A person who wants Bluetooth chooses near-connect's Ledger wallet instead, which the
+// phone answers in its Ledger mode (README.md "Protocol").
 //
 // The phone's key is ed25519 or ML-DSA-65 (post-quantum, NEP-645), chosen by the connect
 // screen's account type. Both are keys of the phone's recovery phrase at the same derivation path,
@@ -14144,7 +13809,7 @@ async function bleRequest(link, { kind, path, keyType = "ed25519", payload = new
 // uninitialized (one more request, "Activate the account"), then goes on with the app's request.
 //
 // This file is the executor's own code. scripts/build-optical-executor.mjs bundles it with the
-// codec (optical.mjs, qr.mjs, borsh.mjs), the Bluetooth transport (ble.js) and the vendored QR
+// codec (optical.mjs, qr.mjs, borsh.mjs) and the vendored QR
 // generator into the single file near-connect loads, host/optical/near-signer-qr-executor.js. Its
 // manifest entry (the schema of near-connect 0.11; every field below is required by
 // `registerDebugWallet`):
@@ -14163,15 +13828,13 @@ async function bleRequest(link, { kind, path, keyType = "ed25519", payload = new
 //                   "signInWithFunctionCallKey": true, "signAndSendTransaction": true,
 //                   "signAndSendTransactions": true, "signDelegateActions": true,
 //                   "mainnet": true, "testnet": true },
-//     "permissions": { "storage": true, "bluetooth": true,
+//     "permissions": { "storage": true,
 //                      "allowsOpen": ["https://<your host>/near-signer-qr-camera.html"] }
 //   }
 //
 // `allowsOpen` is the camera page, served next to the executor; without it near-connect refuses
 // to open the page and the executor says so, leaving a photo and typing. The host must serve the
-// page as HTML (GitHub's raw URLs serve text). `bluetooth` makes near-connect give the iframe
-// `allow="bluetooth *"`; without it the browser's device chooser refuses, and the executor says so
-// and offers the camera.
+// page as HTML (GitHub's raw URLs serve text).
 //
 // near-connect's sandbox gives the iframe no camera: its origin is opaque, and a browser refuses
 // getUserMedia there whatever the iframe's `allow` says (Chrome: "Invalid security origin"). So the
@@ -14187,8 +13850,6 @@ const STORAGE_PATH = "near-signer-qr:derivationPath";
 /// "ml-dsa-65" or "ed25519": the account type chosen at the last connection, which the connect
 /// screen starts with.
 const STORAGE_KEY_TYPE = "near-signer-qr:keyType";
-/// "camera" or "bluetooth": the way the last request went, which the next one starts with.
-const STORAGE_TRANSPORT = "near-signer-qr:transport";
 const DEFAULT_PATH = "44'/397'/0'/0'/1'";
 /// A new connection's account type: quantum-safe, the recommended one.
 const DEFAULT_KEY_TYPE = "ml-dsa-65";
@@ -14200,65 +13861,153 @@ const FPS = 20;
 
 // MARK: - Screens
 
+// The look is iOS in dark mode, to match the phone: near-connect's modal is near-black, cards are
+// iOS's grouped greys, and the accent is NEAR Signer's green. near-connect gives the executor
+// 417 × 556 pixels on a computer (its footer is under that) and a sheet the width of the screen on
+// a phone, so every screen fits that box with no scrolling. Screens and their parts move on one
+// spring (`--spring`, a CSS linear() curve with a little overshoot where the browser has it, an
+// iOS ease-out otherwise); with Reduce Motion they cross-fade instead.
 const STYLE = `<style>
-  :root { color-scheme: dark; --bg: #1d1f20; --card: rgba(255, 255, 255, 0.05); --line: rgba(255, 255, 255, 0.15);
-          --text: #fff; --muted: #ada5a4; --accent: #00d4aa; --accent-ink: #06211a; --danger: #ff6b6b; }
-  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, sans-serif; }
-  .panel { max-width: 440px; margin: 0 auto; padding: 20px 18px 18px; }
-  .header { text-align: center; margin-bottom: 10px; }
-  .title { font-size: 19px; font-weight: 600; margin: 0 0 4px; }
-  .subtitle { color: var(--muted); font-size: 13px; margin: 0; overflow-wrap: anywhere; }
-  .account-id { display: block; margin-top: 4px; font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; color: var(--text); word-break: break-all; }
-  .code-card { background: #fff; border-radius: 12px; padding: 8px; width: 216px; max-width: 100%; margin: 14px auto 0; box-sizing: border-box; }
-  canvas { width: 100%; aspect-ratio: 1; display: block; }
-  .progress { color: var(--muted); font-size: 12px; margin: 8px 0 0; text-align: center; font-variant-numeric: tabular-nums; }
-  .progress:empty { display: none; }
-  /* One line that says what to do now, under the code and on the answer screen. */
-  .lead { color: var(--muted); font-size: 13px; line-height: 1.5; text-align: center; margin: 12px 0 0; text-wrap: pretty; }
-  .lead b { color: var(--text); font-weight: 600; white-space: nowrap; }
+  :root { color-scheme: dark; --bg: #0d0d0d; --card: #1c1c1e; --card-2: #2c2c2e; --line: rgba(84, 84, 88, 0.65);
+          --text: #fff; --muted: rgba(235, 235, 245, 0.6); --faint: rgba(235, 235, 245, 0.3);
+          --accent: #34c796; --accent-ink: #04150f; --danger: #ff453a; --ok: #30d158;
+          --ease: cubic-bezier(0.32, 0.72, 0, 1); --spring: var(--ease); }
+  @supports (transition-timing-function: linear(0, 1)) {
+    :root { --spring: linear(0, 0.009, 0.035 2.1%, 0.141 4.4%, 0.723 12.9%, 0.938 16.7%, 1.017 19.4%, 1.067, 1.089 24.3%, 1.079 26.6%, 1.038 33.3%, 0.997 41%, 0.988 48.1%, 1.001 66.4%, 1); }
+  }
+  html, body { margin: 0; background: var(--bg); }
+  body { color: var(--text); font: 15px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+  .panel { max-width: 417px; min-height: 100%; margin: 0 auto; padding: 16px 20px 16px; box-sizing: border-box; display: flex; flex-direction: column; animation: enter 0.5s var(--spring) both; }
+  @keyframes enter { from { opacity: 0; transform: translateY(14px) scale(0.98); } }
+  .slide-in { animation: slide-in 0.5s var(--spring) both; }
+  .slide-back { animation: slide-back 0.5s var(--spring) both; }
+  @keyframes slide-in { from { opacity: 0; transform: translateX(28px); } }
+  @keyframes slide-back { from { opacity: 0; transform: translateX(-28px); } }
   [hidden] { display: none !important; }
-  .alternatives { color: var(--muted); font-size: 12px; margin: 8px 0 0; text-align: center; }
-  .nobreak { white-space: nowrap; }
-  .linkish { background: none; border: 0; color: var(--accent); font: inherit; cursor: pointer; padding: 0; }
-  input, textarea { font: inherit; width: 100%; box-sizing: border-box; background: rgba(255, 255, 255, 0.05); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 11px 12px; outline: none; }
-  input:focus, textarea:focus { border-color: var(--accent); }
-  textarea.answer { font-family: ui-monospace, Menlo, monospace; font-size: 13px; letter-spacing: 0.5px; text-transform: uppercase; min-height: 50px; resize: none; }
-  textarea.copyable { font-family: ui-monospace, Menlo, monospace; font-size: 13px; resize: none; word-break: break-all; }
-  .btn { display: block; width: 100%; font: inherit; font-weight: 600; font-size: 15px; padding: 12px; border-radius: 12px; border: 0; cursor: pointer; margin-top: 10px; background: var(--accent); color: var(--accent-ink); }
-  .btn:disabled { opacity: 0.5; cursor: default; }
-  .btn-text { background: none; border: 0; color: var(--muted); font: inherit; font-size: 13px; cursor: pointer; display: block; margin: 6px auto 0; padding: 6px 10px; }
-  .btn-text:hover { color: var(--text); }
+
+  /* The top line: where the person is, and a way out. */
+  .topbar { display: flex; align-items: center; justify-content: space-between; min-height: 30px; }
+  .step { color: var(--muted); font-size: 13px; font-weight: 600; letter-spacing: 0.01em; font-variant-numeric: tabular-nums; }
+  .pill { font: inherit; font-size: 14px; font-weight: 500; color: var(--text); background: var(--card-2); border: 0; border-radius: 999px; padding: 6px 14px; cursor: pointer; transition: transform 0.3s var(--spring), background 0.2s; }
+  .pill:hover { background: #3a3a3c; }
+  .pill:active { transform: scale(0.94); }
+  .bars { display: flex; gap: 6px; margin: 10px 0 14px; }
+  .bars i { flex: 1; height: 4px; border-radius: 2px; background: var(--card-2); overflow: hidden; position: relative; }
+  .bars i::after { content: ""; position: absolute; inset: 0; background: var(--accent); border-radius: inherit; transform: scaleX(0); transform-origin: left; transition: transform 0.7s var(--spring); }
+  .bars i.on::after { transform: scaleX(1); }
+  .bars i.now::after { transform: scaleX(1); animation: breathe 1.6s ease-in-out infinite; }
+  @keyframes breathe { 50% { opacity: 0.45; } }
+
+  .header { margin-bottom: 4px; }
+  .title { font-size: 22px; line-height: 1.2; font-weight: 700; letter-spacing: -0.01em; margin: 0 0 4px; text-wrap: balance; }
+  .subtitle { color: var(--muted); font-size: 14px; margin: 0; overflow-wrap: anywhere; }
+  .account-id { display: block; margin-top: 2px; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; color: var(--text); word-break: break-all; }
+
+  /* The request's codes: on white, as a phone's camera wants them. */
+  .code-wrap { width: 240px; max-width: 100%; margin: 12px auto 0; }
+  .code-card { background: #fff; border-radius: 16px; padding: 6px; width: 100%; margin: 0 auto; box-sizing: border-box; box-shadow: 0 8px 30px rgba(52, 199, 150, 0.12); animation: pop 0.6s var(--spring) both 0.08s; }
+  @keyframes pop { from { opacity: 0; transform: scale(0.9); } }
+  canvas { width: 100%; aspect-ratio: 1; display: block; border-radius: 10px; }
+  .progress { color: var(--muted); font-size: 12px; margin: 6px 0 0; text-align: center; font-variant-numeric: tabular-nums; }
+  .progress:empty { display: none; }
+
+  /* What to do, as numbered lines. */
+  .steps { list-style: none; margin: 14px 0 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+  .steps li { display: flex; gap: 10px; align-items: flex-start; font-size: 14px; line-height: 1.4; color: var(--muted); text-wrap: pretty; }
+  .steps li b { color: var(--text); font-weight: 600; }
+  .steps .n { flex: none; width: 22px; height: 22px; border-radius: 50%; background: var(--card-2); color: var(--text); font-size: 12px; font-weight: 700; display: grid; place-items: center; margin-top: -1px; }
+  .lead { color: var(--muted); font-size: 14px; line-height: 1.45; margin: 8px 0 0; text-wrap: pretty; }
+  .lead b { color: var(--text); font-weight: 600; }
+
+  /* The phone facing the computer: the picture on the answer screen. */
+  .hold { display: grid; place-items: center; height: 170px; margin: 10px 0 2px; }
+  .hold svg { overflow: visible; }
+  .hold .phone { animation: lift 2.4s var(--ease) infinite; transform-origin: 50% 100%; }
+  @keyframes lift { 0%, 100% { transform: translateY(4px) rotate(-3deg); } 50% { transform: translateY(-6px) rotate(0deg); } }
+  .hold .scan { animation: scan 2.4s ease-in-out infinite; }
+  @keyframes scan { 0%, 100% { transform: translateY(0); opacity: 0.2; } 50% { transform: translateY(62px); opacity: 0.9; } }
+
+  .spacer { flex: 1; min-height: 8px; }
+  .btn { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; font: inherit; font-weight: 600; font-size: 17px; padding: 14px; border-radius: 14px; border: 0; cursor: pointer; margin-top: 12px; background: var(--accent); color: var(--accent-ink); transition: transform 0.35s var(--spring), filter 0.2s, opacity 0.2s; }
+  .btn:hover { filter: brightness(1.06); }
+  .btn:active { transform: scale(0.97); }
+  .btn:disabled { opacity: 0.45; cursor: default; transform: none; }
+  .btn.quiet { background: var(--card-2); color: var(--text); }
+  .btn-text { background: none; border: 0; color: var(--accent); font: inherit; font-size: 15px; cursor: pointer; display: block; margin: 8px auto 0; padding: 6px 10px; border-radius: 8px; }
+  .btn-text:hover { background: rgba(52, 199, 150, 0.1); }
   .row { display: flex; justify-content: center; gap: 8px; }
-  .row .btn-text { margin: 6px 0 0; }
-  .spinner.small { width: 22px; height: 22px; border-width: 2.5px; margin: 16px auto 0; }
-  .error { color: var(--danger); font-size: 13px; margin: 8px 0 0; }
+  .row .btn-text { margin: 4px 0 0; }
+  .linkish { background: none; border: 0; color: var(--accent); font: inherit; cursor: pointer; padding: 0; }
+  .nobreak { white-space: nowrap; }
+  .alternatives { color: var(--muted); font-size: 13px; margin: 10px 0 0; text-align: center; }
+
+  input, textarea { font: inherit; width: 100%; box-sizing: border-box; background: var(--card); color: var(--text); border: 1px solid transparent; border-radius: 12px; padding: 12px 14px; outline: none; transition: border-color 0.2s, box-shadow 0.2s; }
+  input:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 4px rgba(52, 199, 150, 0.15); }
+  textarea.answer { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 13px; letter-spacing: 0.5px; text-transform: uppercase; min-height: 54px; resize: none; }
+  textarea.copyable { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 13px; resize: none; word-break: break-all; }
+  .error { color: var(--danger); font-size: 13.5px; margin: 10px 0 0; text-align: center; animation: nudge 0.4s var(--ease); }
   .error:empty { display: none; }
-  .list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
-  button.account { font: inherit; text-align: left; width: 100%; padding: 11px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--text); cursor: pointer; display: flex; align-items: center; gap: 10px; }
-  button.account:hover { background: rgba(255, 255, 255, 0.08); }
-  .account-name { flex: 1; min-width: 0; font-family: ui-monospace, Menlo, monospace; font-size: 13px; overflow-wrap: anywhere; }
-  .account-note { color: var(--muted); font-size: 11.5px; font-family: system-ui, -apple-system, sans-serif; display: block; margin-top: 2px; }
-  .chevron { color: var(--muted); flex: none; font-size: 18px; line-height: 1; }
-  details { margin-top: 12px; }
-  summary { cursor: pointer; color: var(--muted); font-size: 13px; list-style: none; }
-  summary::before { content: "\\203A"; display: inline-block; width: 14px; transition: transform 0.15s; }
+  @keyframes nudge { 20% { transform: translateX(-5px); } 45% { transform: translateX(4px); } 70% { transform: translateX(-2px); } }
+
+  /* Lists and choices: iOS's inset grouped cells. */
+  .list { display: flex; flex-direction: column; margin-top: 14px; background: var(--card); border-radius: 14px; overflow: hidden; }
+  button.account { font: inherit; text-align: left; width: 100%; padding: 12px 14px; border: 0; background: none; color: var(--text); cursor: pointer; display: flex; align-items: center; gap: 10px; position: relative; transition: background 0.15s; }
+  button.account + button.account::before { content: ""; position: absolute; top: 0; left: 14px; right: 0; border-top: 0.5px solid var(--line); }
+  button.account:hover { background: var(--card-2); }
+  .account-name { flex: 1; min-width: 0; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 13px; overflow-wrap: anywhere; }
+  .account-note { color: var(--muted); font-size: 12px; font-family: -apple-system, system-ui, sans-serif; display: block; margin-top: 2px; }
+  .chevron { color: var(--faint); flex: none; font-size: 20px; line-height: 1; }
+  details { margin-top: 14px; }
+  summary { cursor: pointer; color: var(--muted); font-size: 14px; list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  summary::before { content: "\\203A"; display: inline-block; width: 14px; transition: transform 0.3s var(--spring); }
   details[open] summary::before { transform: rotate(90deg); }
   details[open] summary { margin-bottom: 8px; }
-  .field-label { font-size: 12px; color: var(--muted); margin: 8px 0 6px; display: block; }
-  /* Choices one under the other, each a card that is the label of its radio, with a line under its name. */
-  .choices { display: flex; flex-direction: column; gap: 8px; }
-  .choice { display: flex; align-items: flex-start; gap: 10px; padding: 11px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); cursor: pointer; }
-  .choice:hover { background: rgba(255, 255, 255, 0.08); }
-  .choice:has(input:checked) { border-color: var(--accent); background: rgba(0, 212, 170, 0.08); }
-  .choice:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .choice input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; padding: 0; accent-color: var(--accent); cursor: pointer; }
+  details[open] > :not(summary) { animation: enter 0.4s var(--spring) both; }
+  .field-label { font-size: 13px; color: var(--muted); margin: 10px 0 6px; display: block; }
+  .choices { display: flex; flex-direction: column; background: var(--card); border-radius: 14px; overflow: hidden; }
+  .choice { display: flex; align-items: flex-start; gap: 12px; padding: 13px 14px; cursor: pointer; position: relative; transition: background 0.15s; }
+  .choice + .choice::before { content: ""; position: absolute; top: 0; left: 46px; right: 0; border-top: 0.5px solid var(--line); }
+  .choice:hover { background: var(--card-2); }
+  .choice:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .choice input { flex: none; appearance: none; width: 20px; height: 20px; margin: 1px 0 0; padding: 0; border-radius: 50%; border: 2px solid var(--faint); cursor: pointer; transition: border 0.3s var(--spring); }
+  .choice input:checked { border: 6px solid var(--accent); }
   .choice-text { flex: 1; min-width: 0; }
   .choice-title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-weight: 600; }
-  .choice-line { display: block; margin-top: 2px; color: var(--muted); font-size: 12.5px; line-height: 1.4; }
-  .tag { font-size: 11px; font-weight: 600; line-height: 1; padding: 3px 7px; border-radius: 999px; background: rgba(0, 212, 170, 0.16); color: var(--accent); white-space: nowrap; }
-  .spinner { width: 28px; height: 28px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; margin: 28px auto 14px; animation: spin 0.8s linear infinite; }
+  .choice-line { display: block; margin-top: 2px; color: var(--muted); font-size: 13px; line-height: 1.4; }
+  .tag { font-size: 11px; font-weight: 600; line-height: 1; padding: 3px 7px; border-radius: 999px; background: rgba(52, 199, 150, 0.16); color: var(--accent); white-space: nowrap; }
+  .muted { color: var(--muted); font-size: 12.5px; }
+
+  /* Waiting: three dots that breathe, under what is happening. */
+  .wait { flex: 1; min-height: 420px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 6px; padding-bottom: 30px; }
+  .dots { display: flex; gap: 8px; margin-bottom: 14px; }
+  .dots i { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); animation: dot 1.2s var(--ease) infinite; }
+  .dots i:nth-child(2) { animation-delay: 0.15s; }
+  .dots i:nth-child(3) { animation-delay: 0.3s; }
+  @keyframes dot { 0%, 80%, 100% { transform: scale(0.6); opacity: 0.35; } 40% { transform: scale(1); opacity: 1; } }
+  .spinner.small { width: 22px; height: 22px; border: 2.5px solid var(--card-2); border-top-color: var(--accent); border-radius: 50%; margin: 14px auto 0; animation: spin 0.8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
-  .muted { color: var(--muted); font-size: 12px; }
+
+  /* The outcome: a check that draws itself in a ring that springs in, or a cross that shakes. */
+  .result { flex: 1; min-height: 440px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 0 8px 24px; }
+  .badge { width: 96px; height: 96px; border-radius: 50%; display: grid; place-items: center; position: relative; animation: badge 0.7s var(--spring) both; }
+  .badge.ok { background: rgba(48, 209, 88, 0.16); color: var(--ok); }
+  .badge.fail { background: rgba(255, 69, 58, 0.16); color: var(--danger); animation: badge 0.6s var(--spring) both, shake 0.5s var(--ease) 0.45s; }
+  .badge::after { content: ""; position: absolute; inset: 0; border-radius: 50%; border: 2px solid currentColor; opacity: 0; animation: ripple 0.9s var(--ease) 0.25s; }
+  .badge svg path { stroke-dasharray: 40; stroke-dashoffset: 40; animation: draw 0.45s var(--ease) 0.28s forwards; }
+  @keyframes badge { from { transform: scale(0.4); opacity: 0; } }
+  @keyframes ripple { from { opacity: 0.6; transform: scale(1); } to { opacity: 0; transform: scale(1.7); } }
+  @keyframes draw { to { stroke-dashoffset: 0; } }
+  @keyframes shake { 20% { transform: translateX(-8px); } 40% { transform: translateX(7px); } 60% { transform: translateX(-4px); } 80% { transform: translateX(2px); } }
+  .result .title { margin-top: 20px; }
+  .result .subtitle { max-width: 320px; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+    .panel, .slide-in, .slide-back { animation: fade 0.2s ease both !important; }
+    @keyframes fade { from { opacity: 0; } }
+    .badge svg path { stroke-dashoffset: 0; }
+  }
 </style>`;
 
 function showScreen(html) {
@@ -14266,15 +14015,60 @@ function showScreen(html) {
     return (id) => document.getElementById(id);
 }
 
-/// A centered title and a muted line under it, as near-connect's own screens have.
+/// A title and a muted line under it.
 function header(title, subtitle = "") {
     return `<div class="header"><h2 class="title">${escapeHtml(title)}</h2>${subtitle ? `<p class="subtitle">${subtitle}</p>` : ""}</div>`;
 }
 
-/// Something is happening that the person can't influence: say what, with a spinner.
+/// "Step 1 of 3" and Cancel, over three bars: `bars` says each bar's state, "on", "now" (the step
+/// the person is on, breathing) or "".
+function topbar(label, bars) {
+    return `
+        <div class="topbar"><span class="step" id="step">${escapeHtml(label)}</span><button class="pill" id="cancel" type="button">Cancel</button></div>
+        <div class="bars" id="bars" aria-hidden="true">${bars.map((state) => `<i class="${state}"></i>`).join("")}</div>`;
+}
+
+/// Something is happening that the person can't influence: say what, with dots that breathe.
 async function showLoading(title, hint = "") {
     await window.selector.ui.showIframe();
-    showScreen(`${header(title, escapeHtml(hint))}<div class="spinner"></div>`);
+    showScreen(
+        `<div class="wait"><div class="dots" aria-hidden="true"><i></i><i></i><i></i></div>${header(title, escapeHtml(hint))}</div>`,
+    );
+}
+
+const CHECK = `<svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
+const CROSS = `<svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>`;
+
+/// How long a success stays up before the window closes: long enough to see the check draw.
+const SUCCESS_MS = 1300;
+
+/// The end of a request that went through: a check that draws itself, a line that says what
+/// happened, then near-connect's window closes by itself.
+async function showSuccess(title, line = "") {
+    await window.selector.ui.showIframe();
+    showScreen(`
+        <div class="result" role="status">
+            <div class="badge ok">${CHECK}</div>
+            ${header(title, escapeHtml(line))}
+            <p class="muted" style="margin-top:14px">This window closes by itself.</p>
+        </div>`);
+    await new Promise((resolve) => setTimeout(resolve, SUCCESS_MS));
+}
+
+/// The end of a request that did not go through, said calmly: a cross that shakes once, what
+/// happened in plain words, and a button to close. Resolves when it is pressed.
+async function showFailure(title, line) {
+    await window.selector.ui.showIframe();
+    return new Promise((resolve) => {
+        const $ = showScreen(`
+            <div class="result" role="alert">
+                <div class="badge fail">${CROSS}</div>
+                ${header(title, escapeHtml(line))}
+            </div>
+            <button class="btn quiet" id="close" type="button">Close</button>`);
+        $("close").addEventListener("click", resolve);
+        $("close").focus();
+    });
 }
 
 /// "ed25519:EHk3…2iSz", the whole key as a tooltip.
@@ -14323,33 +14117,48 @@ function phoneVerdict(status, keyType) {
 
 // MARK: - The transfer
 
-/// Shows `request` to the phone and resolves with the response's result bytes: through the
-/// camera transfer, or over Bluetooth in a browser that has it. Each screen offers the other way,
-/// and the way the request went is remembered for the next one. Rejects with a readable error on
-/// cancel, rejection or any other status. `keyType` ("ed25519" or "ml-dsa-65") names the phone's
-/// key at `path`. `account` is the account the request is about
+/// Shows `request` to the phone as QR codes and resolves with the response's result bytes.
+/// Rejects with a readable error on cancel, rejection or any other status. `keyType` ("ed25519"
+/// or "ml-dsa-65") names the phone's key at `path`. `account` is the account the request is about
 /// (receiver, app), shown on its own line in monospace so a 64-character implicit id wraps
-/// instead of running off the screen.
+/// instead of running off the screen. Bluetooth is not offered here: a person who wants it
+/// chooses near-connect's Ledger wallet, which the phone also answers.
 async function requestFromPhone(request) {
     await window.selector.ui.showIframe();
-    let transport = await preferredTransport();
-    for (;;) {
-        const outcome =
-            transport === "bluetooth" ? await requestOverBluetooth(request) : await requestOverCamera(request);
-        if (!outcome.switchTo) return outcome.result;
-        transport = outcome.switchTo;
-        await window.selector.storage.set(STORAGE_TRANSPORT, transport);
+    return (await requestOverCamera(request)).result;
+}
+
+/// The request screen's step: the phone scans (1) and the person approves there (2). This side
+/// can't see which, as the codes go one way, so both are one step here.
+const STEPS_ON_THE_PHONE = "Steps 1 and 2 of 3";
+
+/// A phone held up with its screen to the computer, a code on it and a line that reads it.
+const PHONE_FACING = `<svg width="120" height="150" viewBox="0 0 120 150" fill="none" aria-hidden="true">
+    <g class="phone">
+        <rect x="30" y="6" width="60" height="124" rx="14" fill="#1c1c1e" stroke="#48484a" stroke-width="2"/>
+        <rect x="50" y="12" width="20" height="6" rx="3" fill="#000"/>
+        <rect x="38" y="34" width="44" height="44" rx="6" fill="#fff"/>
+        <path d="M43 39h10v10H43zM67 39h10v10H67zM43 63h10v10H43zM58 44h4v4h-4zM58 56h8v4h-8zM67 63h4v4h-4zM73 69h4v4h-4zM58 66h4v7h-4z" fill="#000"/>
+        <rect x="38" y="90" width="44" height="6" rx="3" fill="#34c796" opacity="0.8"/>
+        <rect x="44" y="102" width="32" height="5" rx="2.5" fill="#48484a"/>
+    </g>
+    <rect class="scan" x="18" y="34" width="84" height="2" rx="1" fill="#34c796"/>
+</svg>`;
+
+/// The phone said no: in plain words, with nothing to worry about when the person declined.
+async function showRefusal(status, message) {
+    if (status === 0x6985) {
+        await showFailure("You declined on your phone", "Nothing was signed, and nothing has moved.");
+    } else {
+        await showFailure(
+            "Your phone couldn't sign this",
+            `${message.charAt(0).toUpperCase()}${message.slice(1)}.`.replace(/\.\.$/, "."),
+        );
     }
 }
 
-/// The way the last request went, when this browser still has it; the camera otherwise.
-async function preferredTransport() {
-    const stored = await window.selector.storage.get(STORAGE_TRANSPORT);
-    return stored === "bluetooth" && bleAvailable() ? "bluetooth" : "camera";
-}
-
 /// The camera transfer: the request as QR codes, the answer read back. Resolves with
-/// `{ result }`, or with `{ switchTo: "bluetooth" }` when the person would rather use Bluetooth.
+/// `{ result }`.
 async function requestOverCamera({ kind, path, keyType, payload = new Uint8Array(0), title, detail, account }) {
     const deflated = await deflateIfSmaller(payload);
     return new Promise((resolve, reject) => {
@@ -14378,32 +14187,46 @@ async function requestOverCamera({ kind, path, keyType, payload = new Uint8Array
             .map((item, i) => `<span class="nobreak">${item}${i === others.length - 1 ? "." : ""}</span>`)
             .join(" or ");
         const $ = showScreen(`
-            ${header(title, `${escapeHtml(detail)}${account ? `<span class="account-id">${escapeHtml(account)}</span>` : ""}`)}
+            ${topbar(STEPS_ON_THE_PHONE, ["on", "now", ""])}
             <div id="show">
-                <div class="code-card" id="card"><canvas id="code" width="800" height="800"></canvas></div>
+                ${header(title, `${escapeHtml(detail)}${account ? `<span class="account-id">${escapeHtml(account)}</span>` : ""}`)}
+                <div class="code-wrap"><div class="code-card" id="card"><canvas id="code" width="800" height="800"></canvas></div></div>
                 <p class="progress" id="counter"></p>
-                <p class="lead">On the iPhone, open NEAR Signer, tap <b>Scan from computer</b> and point it at this code. Approve there, then continue with the phone's answer.</p>
-                <button class="btn" id="continue" type="button">Continue</button>
-                ${bleAvailable() ? `<button class="btn-text" id="bluetooth" type="button">Use Bluetooth instead</button>` : ""}
+                <ol class="steps">
+                    <li><span class="n">1</span><span>Scan this code with <b>NEAR Signer</b> on your phone.</span></li>
+                    <li><span class="n">2</span><span>Check the details there, then approve.</span></li>
+                </ol>
+                <div class="spacer"></div>
+                <button class="btn" id="continue" type="button">I approved it on my phone</button>
             </div>
             <div id="answer" hidden>
+                ${header("Show your phone to this computer", "Your phone shows a code now.")}
+                <div class="hold" id="hold" aria-hidden="true">${PHONE_FACING}</div>
                 <div class="spinner small" id="waiting" hidden></div>
                 <p class="lead" id="lead"></p>
-                <button class="btn" id="camera" type="button" hidden>Open the camera</button>
-                <button class="btn" id="photo" type="button" hidden>${touch ? "Take a photo" : "Choose a photo"}</button>
-                <p class="alternatives">Or ${alternatives}</p>
                 <input id="file" type="file" accept="image/*" capture="environment" hidden aria-label="A photo of the phone's QR code">
                 <div id="typing" hidden>
                     <textarea id="typed" class="answer" rows="2" placeholder="ABCDE FGHIJ …" autocomplete="off" spellcheck="false" autocapitalize="characters" aria-label="The phone's answer"></textarea>
                     <button class="btn" id="confirm" type="button">Confirm</button>
                 </div>
+                <div class="spacer"></div>
+                <button class="btn" id="camera" type="button" hidden>Open the Camera</button>
+                <button class="btn" id="photo" type="button" hidden>${touch ? "Take a Photo" : "Choose a Photo"}</button>
+                <p class="alternatives">Camera not working? You can ${alternatives}</p>
             </div>
             <p class="error" id="error" aria-live="polite"></p>
-            <div class="row">
-                <button class="btn-text" id="back" type="button" hidden>Back</button>
-                <button class="btn-text" id="cancel" type="button">Cancel</button>
-            </div>
+            <div class="row"><button class="btn-text" id="back" type="button" hidden>Back to the code</button></div>
         `);
+        // Restarts a part's entrance, forwards or back.
+        const slide = (element, back = false) => {
+            element.classList.remove("slide-in", "slide-back");
+            void element.offsetWidth;
+            element.classList.add(back ? "slide-back" : "slide-in");
+        };
+        const setStep = (label, bars) => {
+            $("step").textContent = label;
+            [...$("bars").children].forEach((bar, i) => (bar.className = bars[i]));
+        };
         const canvas = $("code");
         const context = canvas.getContext("2d");
 
@@ -14444,7 +14267,7 @@ async function requestOverCamera({ kind, path, keyType, payload = new Uint8Array
             card.style.width = `${sender.fragmentCount > 1 ? available : codeWidth(modules, available)}px`;
             $("counter").textContent =
                 sender.fragmentCount > 1
-                    ? `${sender.fragmentCount} codes in a loop. Keep the phone on them until it has all ${sender.fragmentCount}.`
+                    ? `${sender.fragmentCount} codes in a loop: the code keeps changing, that's normal.`
                     : "";
         };
         let settle = null;
@@ -14487,12 +14310,12 @@ async function requestOverCamera({ kind, path, keyType, payload = new Uint8Array
             const open = live && (panel !== null || opening);
             $("waiting").hidden = !open;
             $("lead").textContent = open
-                ? "Hold the QR code on the phone up to the camera window."
+                ? "Hold your phone up to the camera window. It closes by itself once it has read the code."
                 : live
-                  ? "Open the camera and hold the QR code on the phone up to it."
+                  ? "A camera window opens: hold your phone up to it."
                   : touch
-                    ? "Take a photo of the QR code on the phone."
-                    : "Choose a photo of the QR code on the phone.";
+                    ? "Take a photo of the code on your phone."
+                    : "Choose a photo of the code on your phone.";
             $("camera").hidden = !live || open;
             $("photo").hidden = live;
         };
@@ -14502,6 +14325,8 @@ async function requestOverCamera({ kind, path, keyType, payload = new Uint8Array
             $("show").hidden = true;
             $("answer").hidden = false;
             $("back").hidden = false;
+            setStep("Step 3 of 3", ["on", "on", "now"]);
+            slide($("answer"));
             clearInterval(timer);
             timer = null;
             syncAnswer(opening);
@@ -14511,10 +14336,13 @@ async function requestOverCamera({ kind, path, keyType, payload = new Uint8Array
             $("back").hidden = true;
             $("show").hidden = false;
             $("error").textContent = "";
+            setStep(STEPS_ON_THE_PHONE, ["on", "now", ""]);
+            slide($("show"), true);
             start();
         };
         const showTyping = () => {
             showAnswer();
+            $("hold").hidden = true;
             $("typing").hidden = false;
             $("typed").focus();
         };
@@ -14559,7 +14387,10 @@ async function requestOverCamera({ kind, path, keyType, payload = new Uint8Array
             }
             if (response.status !== 0x9000) {
                 const message = phoneVerdict(response.status, keyType);
-                finish(() => reject(new Error(`NEAR Signer: ${message}`)), `The phone says: ${message}`);
+                finish(async () => {
+                    await showRefusal(response.status, message);
+                    reject(new Error(`NEAR Signer: ${message}`));
+                }, `The phone says: ${message}`);
                 return true;
             }
             finish(() => resolve({ result: response.result }));
@@ -14647,91 +14478,6 @@ async function requestOverCamera({ kind, path, keyType, payload = new Uint8Array
             else if (id === "photo" || id === "photo-link") $("file").click();
             else if (id === "type") showTyping();
         });
-        $("bluetooth")?.addEventListener("click", () =>
-            finish(() => resolve({ switchTo: "bluetooth" }), "Switched to Bluetooth."),
-        );
-    });
-}
-
-/// Bluetooth: the request goes to the phone's Ledger Nano X emulation (ble.js) and the answer
-/// comes back the same way, with no code to scan. The browser's device chooser opens only from
-/// a click, so the screen has one button, then says what is happening. The phone's verdict (a
-/// rejection, a request it refuses) ends the request as it does with the camera; a link that
-/// failed (no phone chosen, disconnected) is said on the screen, with the button back for
-/// another try. Resolves with `{ result }`, or with `{ switchTo: "camera" }`.
-async function requestOverBluetooth({ kind, path, keyType, payload = new Uint8Array(0), title, detail, account }) {
-    return new Promise((resolve, reject) => {
-        const $ = showScreen(`
-            ${header(title, `${escapeHtml(detail)}${account ? `<span class="account-id">${escapeHtml(account)}</span>` : ""}`)}
-            <p class="lead">On the iPhone, open NEAR Signer and keep it on the screen, with Bluetooth on. Then connect: the browser lists the phone as <b>NEAR Signer</b>.</p>
-            <button class="btn" id="connect" type="button">Connect over Bluetooth</button>
-            <div class="spinner small" id="busy" hidden></div>
-            <p class="progress" id="status" aria-live="polite"></p>
-            <p class="error" id="error" aria-live="polite"></p>
-            <div class="row">
-                <button class="btn-text" id="camera-instead" type="button">Use the camera instead</button>
-                <button class="btn-text" id="cancel" type="button">Cancel</button>
-            </div>
-        `);
-        let link = null;
-        let done = false;
-        const say = (text) => {
-            $("status").textContent = text;
-        };
-        const dropLink = () => {
-            link?.disconnect();
-            link = null;
-        };
-        const finish = (callback) => {
-            if (done) return;
-            done = true;
-            dropLink();
-            callback();
-        };
-        $("connect").addEventListener("click", async () => {
-            $("error").textContent = "";
-            $("connect").disabled = true;
-            $("busy").hidden = false;
-            try {
-                say("Choose NEAR Signer in the browser's list of devices.");
-                link = await bleConnect({ onStatus: say });
-                // Cancelled while connecting: the link that came up is not wanted.
-                if (done) {
-                    dropLink();
-                    return;
-                }
-                say(
-                    kind === "publicKey"
-                        ? "Waiting for the phone to share the address…"
-                        : "Waiting for your approval on the phone…",
-                );
-                const result = await bleRequest(link, {
-                    kind,
-                    path,
-                    keyType,
-                    payload,
-                    onProgress: (sent, total) => {
-                        if (total > 1) say(`Sending the request to the phone: ${sent} of ${total}…`);
-                    },
-                });
-                finish(() => resolve({ result }));
-            } catch (error) {
-                if (done) return;
-                dropLink();
-                if (error instanceof BleStatusError) {
-                    finish(() =>
-                        reject(new Error(`NEAR Signer: ${phoneVerdict(error.status, keyType)}`, { cause: error })),
-                    );
-                    return;
-                }
-                say("");
-                $("error").textContent = error.message;
-                $("connect").disabled = false;
-                $("busy").hidden = true;
-            }
-        });
-        $("camera-instead").addEventListener("click", () => finish(() => resolve({ switchTo: "camera" })));
-        $("cancel").addEventListener("click", () => finish(() => reject(new Error("User cancelled"))));
     });
 }
 
@@ -15057,21 +14803,27 @@ async function promptForConnection(currentPath, currentKeyType) {
                 </span>
             </label>`;
         const $ = showScreen(`
-            ${header("Connect NEAR Signer", "Your iPhone keeps the keys. It shows the account's address for you to approve.")}
-            <p class="field-label" id="type-label">Account type</p>
+            <div class="topbar"><span class="step">NEAR Signer</span><button class="pill" id="cancel" type="button">Cancel</button></div>
+            <div style="height:12px"></div>
+            ${header("Connect your phone", "Your phone keeps the keys. Next, it shares your account's address with this site, once you approve.")}
+            <p class="field-label" id="type-label">Which account?</p>
             <div class="choices" role="radiogroup" aria-labelledby="type-label">
                 ${ACCOUNT_TYPES.map(choice).join("")}
             </div>
-            <label class="field-label" for="path">Derivation path</label>
-            <input id="path" value="${escapeHtml(currentPath)}" autocomplete="off" spellcheck="false">
-            <p class="muted" style="margin:6px 0 0">Which of the phone's keys to use. Keep the default unless you know you need another.</p>
+            <details${currentPath !== DEFAULT_PATH ? " open" : ""}>
+                <summary>Advanced</summary>
+                <label class="field-label" for="path">Derivation path</label>
+                <input id="path" value="${escapeHtml(currentPath)}" autocomplete="off" spellcheck="false">
+                <p class="muted" style="margin:6px 0 0">Which of the phone's keys to use. Keep the default unless you know you need another.</p>
+            </details>
             <p class="error" id="error" aria-live="polite"></p>
+            <div class="spacer"></div>
             <button class="btn" id="next" type="button">Continue</button>
-            <button class="btn-text" id="cancel" type="button">Cancel</button>
         `);
         $("next").addEventListener("click", () => {
             try {
                 pathBytes($("path").value);
+                $("error").textContent = "";
                 const keyType = document.querySelector('input[name="account-type"]:checked')?.value ?? DEFAULT_KEY_TYPE;
                 resolve({ path: $("path").value.trim(), keyType });
             } catch (error) {
@@ -15344,6 +15096,7 @@ class NearSignerQRWallet {
     async signIn(params) {
         try {
             const { accounts } = await this.connect(params);
+            await showSuccess("Connected", accounts[0].accountId);
             return accounts;
         } finally {
             window.selector.ui.hideIframe();
@@ -15364,6 +15117,7 @@ class NearSignerQRWallet {
                 "The app's sign-in message, for",
                 recipient || "the app",
             );
+            await showSuccess("Signed in", accounts[0].accountId);
             return accounts.map((account) => ({
                 ...account,
                 signedMessage: {
@@ -15414,8 +15168,10 @@ class NearSignerQRWallet {
                 "To",
                 params.receiverId,
             );
-            await showLoading("Sending the transaction…");
-            return await sendTransaction(network, withSignature(transaction, signature));
+            await showLoading("Sending the transaction…", "Usually a few seconds");
+            const outcome = await sendTransaction(network, withSignature(transaction, signature));
+            if (!outcomeFailure(outcome, network)) await showSuccess("Sent", `To ${params.receiverId}`);
+            return outcome;
         } finally {
             window.selector.ui.hideIframe();
         }
@@ -15481,6 +15237,7 @@ class NearSignerQRWallet {
                 );
                 signedDelegateActions.push(bytesToBase64(withSignature(delegate, signature)));
             }
+            await showSuccess("Signed", "The app sends it on for you.");
         } finally {
             window.selector.ui.hideIframe();
         }
@@ -15506,6 +15263,7 @@ class NearSignerQRWallet {
                 "For",
                 params.recipient || "the app",
             );
+            await showSuccess("Signed", `The app has your signature as ${account.accountId}.`);
             return { accountId: account.accountId, publicKey: account.publicKey, signature: bytesToBase64(signature) };
         } finally {
             window.selector.ui.hideIframe();

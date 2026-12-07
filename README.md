@@ -605,13 +605,9 @@ Chromium with Playwright, reading the codes back from the canvas, letting `near-
 answer as the phone and returning its answer typed, through the camera page (a fake camera stream)
 and as a photo through the file chooser; it needs a browser, so it isn't in CI (how to run it is in
 its `lib.mjs`). `test-answer-loop.mjs` reads a quantum-safe key's loop of answer codes through
-the demo page's camera and the executor's camera page; `test-dapp-ble.mjs` drives the executor's
-Bluetooth screens with a fake `navigator.bluetooth` bridged to the simulator; `test-dapp-pq.mjs`
+the demo page's camera and the executor's camera page; `test-dapp-pq.mjs`
 takes the simulator's quantum-safe account through the dapp on testnet (its universal account,
-the first deposit from `thi3.testnet`, the activation and a transfer). Outside a browser,
-`node host/optical/test_ble.mjs` tests the executor's Bluetooth transport against
-`near-signer-sim --ble-packets` through `host/compat/fake-bluetooth.mjs`, which the compat
-harness shares. `host/rust/near-signer-qr/` is the third implementation, a Rust crate for near-cli-rs and
+the first deposit from `thi3.testnet`, the activation and a transfer). `host/rust/near-signer-qr/` is the third implementation, a Rust crate for near-cli-rs and
 other Rust tools, with a `near-signer-qr` binary that takes the same commands and options
 (`cargo run --manifest-path host/rust/near-signer-qr/Cargo.toml -- sign-tx --tx <base64>`); its
 frames are identical to the JavaScript sender's (for uncompressed payloads: the two DEFLATE
@@ -705,9 +701,8 @@ Browsers (near-connect) show a chooser instead.
 
 1. Open the dapp in Chrome or Edge on a computer.
 2. Choose the **Ledger** wallet, then **Bluetooth**, then **NEAR Signer** in the browser's device
-   chooser (classic accounts only: Ledger wallets read 32-byte keys). Or choose the **NEAR Signer**
-   wallet where the dapp offers it, pick the account type, and press **Use Bluetooth instead** on
-   the request screen: that route carries quantum-safe accounts too.
+   chooser (classic accounts only: Ledger wallets read 32-byte keys). The **NEAR Signer** wallet
+   goes through the camera only; quantum-safe accounts use it.
 
 **Any other tool** can go through `near-signer-host --ble` (`pip install bleak`), for example
 with a transaction prepared offline by near-cli-rs:
@@ -786,13 +781,12 @@ exist yet asks for its first deposit (the id to copy, then "I've sent it, check 
 but not activated gets one more request from the phone, "Activate the account" (signer and
 receiver the account, one key-only `UniversalStateInit`, nonce `bootstrap_nonce + 1`). The app's
 request follows once the key is on the chain. The executor trusts ML-DSA-65 signatures (WebCrypto has none); the
-network verifies them. In a browser with Web Bluetooth (Chrome, Edge) every request screen also
-offers **Use Bluetooth instead**: Connect over Bluetooth (the browser's device chooser needs the
-click), the phone listed as NEAR Signer, the request over the Ledger protocol in standard
-250-byte chunks, the answer typed by its length; the executor remembers the way taken and offers
-**Use the camera instead** the other way round. Safari and Firefox see the codes only. The
-manifest's `permissions` need `"bluetooth": true` for that (near-connect then gives the iframe
-`allow="bluetooth *"`; without it the chooser refuses and the executor says so), next to
+network verifies them. The executor offers no Bluetooth: a person who wants it chooses
+near-connect's Ledger wallet. Its screens fit the 417 × 556 pixels near-connect gives a sandboxed
+wallet on a computer (and its bottom sheet on a phone): steps 1 and 2 are the codes with "Scan
+this code with NEAR Signer" and "Check the details there, then approve", step 3 the phone's
+answer; a request that went through ends on a check mark before the window closes, and one the
+phone refused on what happened in plain words and Close. The manifest's `permissions` need
 `storage` and `allowsOpen`. With the patch in `host/patches/`, near-cli-rs itself
 gains `sign-with-near-signer-qr` (and `use-near-signer-qr` for the faucet-sponsored account
 creation), which shows the codes and takes the typed or pasted answer in place of a Ledger.
@@ -867,11 +861,6 @@ Verified on Linux (Swift 6.2 + swift-crypto):
   loss. The three fountain-code implementations agree frame for frame; 18 Node and 27 Rust
   tests cover the codecs. The simulator's quantum-safe account signs the same way; Node checks
   the answer's shape and the Rust binary verifies the 3309-byte signature.
-- **Executor over Bluetooth.** The near-connect executor's own Web Bluetooth transport
-  (`host/optical/executor/ble.js`) ran against the simulator's BLE packets through the same fake
-  `navigator.bluetooth` the compat harness uses (`host/compat/fake-bluetooth.mjs`): framing,
-  APDUs, status words, a classic key and signature (verified), the quantum-safe key and its
-  3309-byte signature; `browser-test/test-dapp-ble.mjs` drove its screens in Chromium.
 - **Quantum-safe derivation.** NEP-649's test vectors (its two 24-word vectors at
   `m/44'/397'/0'` and `m/44'/397'/0'/0'/1'`, and the first SLIP-10-shaped one) give the same node
   secrets and public keys in Swift, and NEP-645's secret-key example the same handle.

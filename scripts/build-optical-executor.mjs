@@ -16,7 +16,6 @@
 //   host/optical/borsh.mjs                    transactions, delegate actions, NEP-413 payloads, keys and account ids
 //   host/optical/qr.mjs                       drawing
 //   host/optical/scan.mjs                     reading the phone's answer with a camera or from a photo
-//   host/optical/executor/ble.js              the Bluetooth transport (Web Bluetooth, Ledger protocol)
 //   host/optical/executor/main.js             the executor itself
 //   host/optical/executor/camera.html, camera.js   the camera page
 
@@ -73,7 +72,6 @@ write(
         plain("borsh.mjs"),
         qr,
         plain("scan.mjs"),
-        plain("executor/ble.js"),
         plain("executor/main.js"),
         "})();",
         "",

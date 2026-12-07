@@ -21,7 +21,7 @@
 <main>
   <h1>NEAR Signer in a near-connect dapp</h1>
   <p>A minimal dapp using <code>@hot-labs/near-connect</code> with the NEAR Signer executor
-    registered as a debug wallet (QR codes, or Bluetooth in a browser that has it). Serve this
+    registered as a debug wallet (QR codes). Serve this
     folder over http://localhost (the executor is loaded from <code>./near-signer-qr-executor.js</code>)
     and have the app open on the phone.</p>
 
@@ -71,11 +71,9 @@
       mainnet: true,
       testnet: true,
     },
-    // The camera page the executor opens to read the phone's answer, served next to it, and
-    // Bluetooth for the iframe (Web Bluetooth to the phone, in browsers that have it).
+    // The camera page the executor opens to read the phone's answer, served next to it.
     permissions: {
       storage: true,
-      bluetooth: true,
       allowsOpen: [new URL("./near-signer-qr-camera.html", location.href).href],
     },
   };

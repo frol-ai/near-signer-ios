@@ -8,7 +8,7 @@
 //   npx --yes playwright@1.56.1 install chromium       # or CHROME_BIN=/path/to/chrome
 //   node test-index.mjs && node test-dapp.mjs && node test-dapp-edges.mjs
 //
-// test-dapp-ble.mjs, test-answer-loop.mjs and test-dapp-pq.mjs (testnet, see its header) run the
+// test-answer-loop.mjs and test-dapp-pq.mjs (testnet, see its header) run the
 // same way.
 //
 import { chromium } from "playwright-core";
