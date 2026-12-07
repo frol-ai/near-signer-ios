@@ -387,6 +387,9 @@ struct ScanCard: View {
             Button(action: scan) {
                 Label("Scan Code", systemImage: "camera.viewfinder")
                     .font(.headline)
+                    // In a List row the icon takes the accent tint, green on the green button:
+                    // invisible, yet still taking room and pushing the text off center.
+                    .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
             }
             .prominentActionStyle()
