@@ -51,6 +51,8 @@ final class AppModel {
     private(set) var bleStatus: BLEStatus = .off
     private(set) var bridgeStatus: BridgeStatus = .off
     private(set) var networkAvailable = false
+    /// Bumped when the phone's Face ID or passcode changed, so views that show them redraw.
+    private(set) var authenticationRevision = 0
     /// False until SwiftUI reports the scene active, so the privacy shield covers the launch and
     /// the lock screen sees the change to active.
     private(set) var isSceneActive = false
@@ -245,7 +247,11 @@ final class AppModel {
 
     func setSceneActive(_ active: Bool) {
         isSceneActive = active
-        if active { unlockedWhileInactive = false }
+        if active {
+            unlockedWhileInactive = false
+            // Face ID or the passcode may have been changed in the Settings app meanwhile.
+            if SecureKeyVault.refreshDeviceAuthentication() { authenticationRevision += 1 }
+        }
         if !active {
             // Automatic refusals are written in batches; write them before iOS may suspend the app.
             let store = historyStore
@@ -913,6 +919,7 @@ final class AppModel {
 
 extension AppModel {
     var securityItems: [SecurityItem] {
+        _ = authenticationRevision
         let enclave = SecureKeyVault.usesSecureEnclave
         let passcode = SecureKeyVault.deviceHasPasscode
         let offline = !networkAvailable

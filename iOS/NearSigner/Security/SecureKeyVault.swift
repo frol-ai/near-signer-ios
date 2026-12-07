@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import LocalAuthentication
 import NearSignerCore
+import os
 import Security
 
 enum VaultError: LocalizedError {
@@ -78,15 +79,54 @@ final class SecureKeyVault: KeyVault, @unchecked Sendable {
         #endif
     }
 
-    static var deviceHasPasscode: Bool {
-        LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
+    /// What the phone offers to authenticate with. Each `canEvaluatePolicy` is a synchronous call
+    /// to the system's authentication service, too slow for views that read these labels on every
+    /// redraw (dozens of calls per screen change made the app sluggish), and a blocking call from
+    /// Swift concurrency. So they're read once and again each time the app comes back to the
+    /// foreground: a passcode or Face ID can only be set up or removed in the Settings app.
+    /// Signing never relies on this copy: `authenticate` asks the system itself, and the keychain
+    /// enforces each key's access control.
+    struct DeviceAuthentication: Equatable, Sendable {
+        var biometryType: LABiometryType
+        /// Face ID, Touch ID or Optic ID is set up (even if locked out after failed tries).
+        var hasBiometrics: Bool
+        var hasPasscode: Bool
+
+        static func read() -> DeviceAuthentication {
+            let context = LAContext()
+            var error: NSError?
+            let biometrics = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+            return DeviceAuthentication(
+                biometryType: context.biometryType,
+                hasBiometrics: biometrics || error?.code == LAError.Code.biometryLockout.rawValue,
+                hasPasscode: context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil))
+        }
     }
+
+    private static let authenticationCache = OSAllocatedUnfairLock<DeviceAuthentication?>(initialState: nil)
+
+    static var deviceAuthentication: DeviceAuthentication {
+        if let cached = authenticationCache.withLock({ $0 }) { return cached }
+        let state = DeviceAuthentication.read()
+        authenticationCache.withLock { $0 = state }
+        return state
+    }
+
+    /// Reads the phone's authentication again. True when something changed.
+    @discardableResult
+    static func refreshDeviceAuthentication() -> Bool {
+        let state = DeviceAuthentication.read()
+        return authenticationCache.withLock { cached in
+            defer { cached = state }
+            return cached != state
+        }
+    }
+
+    static var deviceHasPasscode: Bool { deviceAuthentication.hasPasscode }
 
     /// SF Symbol for the device's biometry, for buttons that trigger it.
     static var biometrySymbol: String {
-        let context = LAContext()
-        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-        switch context.biometryType {
+        switch deviceAuthentication.biometryType {
         case .faceID: return "faceid"
         case .touchID: return "touchid"
         case .opticID: return "opticid"
@@ -95,17 +135,11 @@ final class SecureKeyVault: KeyVault, @unchecked Sendable {
     }
 
     /// True when Face ID, Touch ID or Optic ID is set up (even if locked out after failed tries).
-    static var hasBiometrics: Bool {
-        var error: NSError?
-        if LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) { return true }
-        return error?.code == LAError.Code.biometryLockout.rawValue
-    }
+    static var hasBiometrics: Bool { deviceAuthentication.hasBiometrics }
 
     /// "Face ID", "Touch ID", or "Passcode" when the phone has no biometrics set up.
     static var biometryName: String {
-        let context = LAContext()
-        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-        switch context.biometryType {
+        switch deviceAuthentication.biometryType {
         case .faceID: return "Face ID"
         case .touchID: return "Touch ID"
         case .opticID: return "Optic ID"
