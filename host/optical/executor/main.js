@@ -1,9 +1,10 @@
 // NEAR Signer executor for near-connect: the request goes to the phone as a loop of QR codes and
 // the answer comes back as one QR code, or as a loop of codes when it is longer than one holds
-// (see README.md "Camera transfer"). It needs no radio: the phone's camera is the only input, and
+// (see README.md "Camera transfer"). That needs no radio: the phone's camera is the only input, and
 // a camera on this side (live, or a photo taken in place on a phone or tablet), or typing, the way
-// back. A person who wants Bluetooth chooses near-connect's Ledger wallet instead, which the
-// phone answers in its Ledger mode (README.md "Protocol").
+// back. In a browser with Web Bluetooth (Chrome, Edge) every request can go over Bluetooth
+// instead, to the phone's Ledger Mode (README.md "Protocol", ble.js here): each request screen
+// offers the other way, and the way taken is remembered for the next request.
 //
 // The phone's key is ed25519 or ML-DSA-65 (post-quantum, NEP-645), chosen by the connect
 // screen's account type. Both are keys of the phone's recovery phrase at the same derivation path,
@@ -19,7 +20,7 @@
 // uninitialized (one more request, "Activate the account"), then goes on with the app's request.
 //
 // This file is the executor's own code. scripts/build-optical-executor.mjs bundles it with the
-// codec (optical.mjs, qr.mjs, borsh.mjs) and the vendored QR
+// codec (optical.mjs, qr.mjs, borsh.mjs), the Bluetooth transport (ble.js) and the vendored QR
 // generator into the single file near-connect loads, host/optical/near-signer-qr-executor.js. Its
 // manifest entry (the schema of near-connect 0.11; every field below is required by
 // `registerDebugWallet`):
@@ -28,7 +29,7 @@
 //     "id": "near-signer-qr",
 //     "name": "NEAR Signer",
 //     "icon": "https://<your host>/icon.png",
-//     "description": "An iPhone as a hardware wallet, through QR codes: no Bluetooth, no USB.",
+//     "description": "An iPhone as a hardware wallet, through QR codes or Bluetooth: no USB.",
 //     "website": "https://github.com/Near-One/near-signer",
 //     "version": "1.0.0",
 //     "executor": "https://<your host>/near-signer-qr-executor.js",
@@ -38,13 +39,15 @@
 //                   "signInWithFunctionCallKey": true, "signAndSendTransaction": true,
 //                   "signAndSendTransactions": true, "signDelegateActions": true,
 //                   "mainnet": true, "testnet": true },
-//     "permissions": { "storage": true,
+//     "permissions": { "storage": true, "bluetooth": true,
 //                      "allowsOpen": ["https://<your host>/near-signer-qr-camera.html"] }
 //   }
 //
 // `allowsOpen` is the camera page, served next to the executor; without it near-connect refuses
 // to open the page and the executor says so, leaving a photo and typing. The host must serve the
-// page as HTML (GitHub's raw URLs serve text).
+// page as HTML (GitHub's raw URLs serve text). `bluetooth` makes near-connect give the iframe
+// `allow="bluetooth *"`; without it the browser's device chooser refuses, and the executor says so
+// and offers the camera.
 //
 // near-connect's sandbox gives the iframe no camera: its origin is opaque, and a browser refuses
 // getUserMedia there whatever the iframe's `allow` says (Chrome: "Invalid security origin"). So the
@@ -60,6 +63,8 @@ const STORAGE_PATH = "near-signer-qr:derivationPath";
 /// "ml-dsa-65" or "ed25519": the account type chosen at the last connection, which the connect
 /// screen starts with.
 const STORAGE_KEY_TYPE = "near-signer-qr:keyType";
+/// "camera" or "bluetooth": the way the last request went, which the next one starts with.
+const STORAGE_TRANSPORT = "near-signer-qr:transport";
 const DEFAULT_PATH = "44'/397'/0'/0'/1'";
 /// A new connection's account type: quantum-safe, the recommended one.
 const DEFAULT_KEY_TYPE = "ml-dsa-65";
@@ -254,6 +259,9 @@ async function inFlow(total, body) {
     } finally {
         flow.total = 0;
         flow.at = 0;
+        // A Bluetooth link lasts as long as the flow: the phone is free again once it is done.
+        bleLink?.disconnect();
+        bleLink = null;
     }
 }
 
@@ -381,22 +389,39 @@ function phoneVerdict(status, keyType) {
 
 // MARK: - The transfer
 
-/// Shows `request` to the phone as QR codes and resolves with the response's result bytes.
-/// Rejects with a readable error on cancel, rejection or any other status. `keyType` ("ed25519"
-/// or "ml-dsa-65") names the phone's key at `path`. `account` is the account the request is about
-/// (receiver, app), shown on its own line in monospace so a 64-character implicit id wraps
-/// instead of running off the screen. Bluetooth is not offered here: a person who wants it
-/// chooses near-connect's Ledger wallet, which the phone also answers.
-/// The request takes two steps of the flow (a request on its own is a flow of two): the code,
-/// which the phone scans and the person approves there (this side can't see which, as the codes
-/// go one way), then the phone's answer.
+/// Shows `request` to the phone and resolves with the response's result bytes: as QR codes, or
+/// over Bluetooth in a browser that has it. Each screen offers the other way, and the way the
+/// request went is remembered for the next one. Rejects with a readable error on cancel,
+/// rejection or any other status. `keyType` ("ed25519" or "ml-dsa-65") names the phone's key at
+/// `path`. `account` is the account the request is about (receiver, app), shown on its own line
+/// in monospace so a 64-character implicit id wraps instead of running off the screen.
+/// The request takes two steps of the flow (a request on its own is a flow of two). With the
+/// camera: the code, which the phone scans and the person approves there (this side can't see
+/// which, as the codes go one way), then the phone's answer. Over Bluetooth: connecting, then the
+/// approval on the phone, whose answer comes back by itself.
 async function requestFromPhone(request) {
     await window.selector.ui.showIframe();
     return inFlow(2, async () => {
-        const { result } = await requestOverCamera(request);
-        stepDone(2);
-        return result;
+        let transport = await preferredTransport();
+        for (;;) {
+            const outcome =
+                transport === "bluetooth" ? await requestOverBluetooth(request) : await requestOverCamera(request);
+            if (outcome.switchTo) {
+                transport = outcome.switchTo;
+                await window.selector.storage.set(STORAGE_TRANSPORT, transport);
+                continue;
+            }
+            await window.selector.storage.set(STORAGE_TRANSPORT, transport);
+            stepDone(2);
+            return outcome.result;
+        }
     });
+}
+
+/// The way the last request went, when this browser still has it; the camera otherwise.
+async function preferredTransport() {
+    const stored = await window.selector.storage.get(STORAGE_TRANSPORT);
+    return stored === "bluetooth" && bleAvailable() ? "bluetooth" : "camera";
 }
 
 /// The marks of the code screen's two lines: scan, then approve.
@@ -429,7 +454,7 @@ async function showRefusal(status, message) {
 }
 
 /// The camera transfer: the request as QR codes, the answer read back. Resolves with
-/// `{ result }`.
+/// `{ result }`, or with `{ switchTo: "bluetooth" }` when the person would rather use Bluetooth.
 async function requestOverCamera({ kind, path, keyType, payload = new Uint8Array(0), title, detail, account }) {
     const deflated = await deflateIfSmaller(payload);
     return new Promise((resolve, reject) => {
@@ -469,6 +494,7 @@ async function requestOverCamera({ kind, path, keyType, payload = new Uint8Array
                 </ol>
                 <div class="spacer"></div>
                 <button class="btn" id="continue" type="button">I approved it on my phone</button>
+                ${bleAvailable() ? `<button class="btn-text" id="bluetooth" type="button">Use Bluetooth instead</button>` : ""}
             </div>
             <div id="answer" hidden>
                 ${header("Show your phone to this computer", "Your phone shows a code now.")}
@@ -751,6 +777,154 @@ async function requestOverCamera({ kind, path, keyType, payload = new Uint8Array
             else if (id === "photo" || id === "photo-link") $("file").click();
             else if (id === "type") showTyping();
         });
+        $("bluetooth")?.addEventListener("click", () =>
+            finish(() => resolve({ switchTo: "bluetooth" }), "Switched to Bluetooth."),
+        );
+    });
+}
+
+/// The Bluetooth link to the phone, kept between the requests of one flow (a sign-in with a
+/// message, a batch, an activation) while it is up, and the phone it went to, which connects
+/// again without the chooser when the link dropped. near-connect opens a new iframe for each
+/// thing the app asks, so a new flow chooses the phone again.
+let bleLink = null;
+let bleDevice = null;
+
+/// A phone with radio waves: the picture of the Bluetooth screen's steps.
+const ICON_BLUETOOTH = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7l10 10-5 5V2l5 5L7 17"/></svg>`;
+const ICON_PHONE = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2.5"/><path d="M11 18h2"/></svg>`;
+
+/// Bluetooth: the request goes to the phone's Ledger Mode (ble.js) and the answer comes back the
+/// same way, with no code to scan. Two parts, one step each. First connecting: what to do on the
+/// phone and Connect over Bluetooth (the browser's device chooser opens only from a click), which
+/// a link still up from the last request skips. Then the approval on the phone, waited for
+/// here. The phone's verdict (a rejection, a request it refuses) ends the request as it does with
+/// the camera; a link that failed (no phone chosen, disconnected) is said on the first part, with
+/// the button back for another try. Resolves with `{ result }`, or with `{ switchTo: "camera" }`.
+async function requestOverBluetooth({ kind, path, keyType, payload = new Uint8Array(0), title, detail, account }) {
+    return new Promise((resolve, reject) => {
+        const asking = kind === "publicKey";
+        const $ = showScreen(`
+            ${topbar()}
+            <div id="connecting">
+                ${header(title, `${escapeHtml(detail)}${account ? `<span class="account-id">${escapeHtml(account)}</span>` : ""}`)}
+                <ol class="steps">
+                    <li><span class="n">${ICON_PHONE}</span><span>On your phone, open <b>NEAR Signer</b> and turn on <b>Ledger Mode</b> in Settings.</span></li>
+                    <li><span class="n">${ICON_BLUETOOTH}</span><span>Connect, then choose <b>NEAR Signer</b> in the browser's list.</span></li>
+                </ol>
+                <div class="spacer"></div>
+                <p class="progress" id="linking" aria-live="polite"></p>
+                <button class="btn" id="connect" type="button">Connect over Bluetooth</button>
+                <button class="btn-text" id="camera-instead" type="button">Use the camera instead</button>
+            </div>
+            <div id="approving" class="wait" hidden>
+                <div class="dots" aria-hidden="true"><i></i><i></i><i></i></div>
+                ${header(asking ? "Allow it on your phone" : "Approve on your phone", asking ? "If NEAR Signer asks, allow it to share the address." : "Check the details in NEAR Signer, then approve.")}
+                <p class="progress" id="sending" aria-live="polite"></p>
+            </div>
+            <p class="error" id="error" aria-live="polite"></p>
+        `);
+        let done = false;
+        const setStep = (offset) => {
+            $("step").textContent = stepLabel(offset);
+            const bars = stepBars(offset);
+            [...$("bars").children].forEach((bar, i) => (bar.className = bars[i]));
+        };
+        const dropLink = () => {
+            bleLink?.disconnect();
+            bleLink = null;
+        };
+        const finish = (callback) => {
+            if (done) return;
+            done = true;
+            document.removeEventListener("keydown", onKeydown);
+            callback();
+        };
+        const cancel = () =>
+            finish(() => {
+                // The phone's question goes away with the link.
+                dropLink();
+                reject(new Error("User cancelled"));
+            });
+        const onKeydown = (event) => {
+            if (!done && event.key === "Escape") cancel();
+        };
+        document.addEventListener("keydown", onKeydown);
+        const showConnecting = (error = "") => {
+            $("approving").hidden = true;
+            $("connecting").hidden = false;
+            $("connect").disabled = false;
+            $("linking").textContent = "";
+            $("error").textContent = error;
+            setStep(0);
+        };
+        const showApproving = () => {
+            if (!$("approving").hidden) return;
+            $("connecting").hidden = true;
+            $("approving").hidden = false;
+            $("error").textContent = "";
+            setStep(1);
+            $("approving").classList.add("slide-in");
+        };
+        const send = async () => {
+            showApproving();
+            try {
+                const result = await bleRequest(bleLink, {
+                    kind,
+                    path,
+                    keyType,
+                    payload,
+                    onProgress: (sent, total) => {
+                        if (total > 1 && sent < total)
+                            $("sending").textContent = `Sending the request: ${sent} of ${total}…`;
+                        else $("sending").textContent = "";
+                    },
+                });
+                finish(() => resolve({ result }));
+            } catch (error) {
+                if (done) return;
+                if (error instanceof BleStatusError) {
+                    const message = phoneVerdict(error.status, keyType);
+                    finish(async () => {
+                        await showRefusal(error.status, message);
+                        reject(new Error(`NEAR Signer: ${message}`, { cause: error }));
+                    });
+                    return;
+                }
+                dropLink();
+                showConnecting(error.message);
+            }
+        };
+        $("connect").addEventListener("click", async () => {
+            $("error").textContent = "";
+            $("connect").disabled = true;
+            $("linking").textContent = bleDevice ? "Connecting…" : "Choose NEAR Signer in the browser's list.";
+            try {
+                try {
+                    bleLink = await bleConnect({
+                        device: bleDevice,
+                        onStatus: (text) => ($("linking").textContent = text),
+                    });
+                } catch (error) {
+                    // The phone chosen before is gone (out of range, another phone): choose again.
+                    if (!bleDevice) throw error;
+                    bleDevice = null;
+                    $("linking").textContent = "Choose NEAR Signer in the browser's list.";
+                    bleLink = await bleConnect({ onStatus: (text) => ($("linking").textContent = text) });
+                }
+                bleDevice = bleLink.device;
+            } catch (error) {
+                if (!done) showConnecting(error.message);
+                return;
+            }
+            // Cancelled while connecting: the link that came up stays for the next request.
+            if (done) return;
+            send();
+        });
+        $("camera-instead").addEventListener("click", () => finish(() => resolve({ switchTo: "camera" })));
+        $("cancel").addEventListener("click", cancel);
+        if (bleLink?.connected()) send();
+        else bleLink = null;
     });
 }
 

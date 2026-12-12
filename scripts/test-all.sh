@@ -42,6 +42,12 @@ response="$(node host/optical/near-signer-qr.mjs sign-tx --tx-file "$deploy_tx" 
 node host/optical/near-signer-qr.mjs verify --response "$response" --session-id 0badcafe --tx-file "$deploy_tx" \
     --public-key ed25519:EHk3HArKPRpX7564aTMD7VJdbQRoWA9JvJaEvbta2iSz
 
+echo "== executor Bluetooth transport <-> near-signer-sim --ble-packets"
+# The near-connect executor's own Web Bluetooth transport (host/optical/executor/ble.js) against
+# the simulator's BLE packets, through the same fake navigator.bluetooth as the compat harness:
+# framing, APDUs, status words, classic and quantum-safe keys and signatures.
+node host/optical/test_ble.mjs
+
 echo "== camera transfer, quantum-safe account: node sender -> near-signer-sim optical -> node check"
 # The phrase's quantum-safe account 1 (m/44'/397'/0'/0'/1' in the ML-DSA-65 tree, NEP-649) signs a
 # transfer that names it; the key type follows the transaction's key. Its answer is 3309 bytes, which a phone shows as a loop of NSR1: codes;

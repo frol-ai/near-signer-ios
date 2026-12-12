@@ -8,18 +8,19 @@
 //   npx --yes playwright@1.56.1 install chromium       # or CHROME_BIN=/path/to/chrome
 //   node test-index.mjs && node test-dapp.mjs && node test-dapp-edges.mjs
 //
-// test-answer-loop.mjs and test-dapp-pq.mjs (testnet, see its header) run the
+// test-dapp-ble.mjs, test-answer-loop.mjs and test-dapp-pq.mjs (testnet, see its header) run the
 // same way.
 //
 import { chromium } from "playwright-core";
 import { PNG } from "pngjs";
 import jsQR from "jsqr";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { Receiver, ResponseReceiver, parseResponse } from "../optical.mjs";
 
 const qrcode = (await import("../vendor/qrcode-generator.js")).default;
 
-export const SIM = new URL("../../../.build/debug/near-signer-sim", import.meta.url).pathname;
+export const SIM = fileURLToPath(new URL("../../../.build/debug/near-signer-sim", import.meta.url));
 export const TRANSFER_TX =
     "DQAAAGFsaWNlLnRlc3RuZXQAxXHjPi42wsco1hfqd6iOIyDIaX6si0Y638ASi5aCXL8HAAAAAAAAAAsAAABib2IudGVzdG5ldDlKvrNecHYJ3o9ztj1DvRo3b/5nk1yqaJN90pvATmc8AQAAAAMAAIBxZDO2KaM9AQAAAAAA";
 

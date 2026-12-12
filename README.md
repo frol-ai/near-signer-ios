@@ -631,7 +631,8 @@ ESLint and `npm run build` the bundle (the package has dev dependencies only), a
 `host/optical/browser-test/` drives the page, the test dapp and the executor in a headless
 Chromium with Playwright, reading the codes back from the canvas, letting `near-signer-sim`
 answer as the phone and returning its answer typed, through the camera page (a fake camera stream)
-and as a photo through the file chooser; it needs a browser, so it isn't in CI (how to run it is in
+and as a photo through the file chooser, and over Bluetooth through a fake `navigator.bluetooth`
+that relays to `near-signer-sim --ble-packets` (`test-dapp-ble.mjs`); it needs a browser, so it isn't in CI (how to run it is in
 its `lib.mjs`). `test-answer-loop.mjs` reads a quantum-safe key's loop of answer codes through
 the demo page's camera and the executor's camera page; `test-dapp-pq.mjs`
 takes the simulator's quantum-safe account through the dapp on testnet (its universal account,
@@ -810,8 +811,12 @@ exist yet asks for its first deposit (the address to copy, then "I've sent it");
 but not activated gets one more request from the phone, "Activate the account" (signer and
 receiver the account, one key-only `UniversalStateInit`, nonce `bootstrap_nonce + 1`). The app's
 request follows once the key is on the chain. The executor trusts ML-DSA-65 signatures (WebCrypto has none); the
-network verifies them. The executor offers no Bluetooth: a person who wants it chooses
-near-connect's Ledger wallet. Its screens fit the 417 × 556 pixels near-connect gives a sandboxed
+network verifies them. In a browser with Web Bluetooth (Chrome, Edge) each request screen also
+offers Bluetooth ("Use Bluetooth instead", and back with "Use the camera instead"): the request
+goes to the phone's Ledger Mode over the Ledger protocol (see "Protocol"), with P1's bit `0x40`
+for a quantum-safe key, and the answer comes back the same way, with no code to scan. "Connect
+over Bluetooth" opens the browser's device chooser; the link stays up for the rest of the flow
+and closes when it ends, and the way the last request went is the one the next starts with. Its screens fit the 417 × 556 pixels near-connect gives a sandboxed
 wallet on a computer (and its bottom sheet on a phone). Each call is one flow, its steps counted
 across all its screens ("Step 2 of 4", over one bar per step): a choice on the computer is one
 step, and each request to the phone two, its codes ("Scan this code with NEAR Signer", "Check the
@@ -824,7 +829,8 @@ the key's own account, the first one chosen, and its button names the account it
 with a note when the index can't be reached. A request that went through ends on a check mark,
 then the next step or the window closing, and one the phone refused on what happened in plain
 words and Close. The manifest's `permissions` need
-`storage` and `allowsOpen`. With the patch in `host/patches/`, near-cli-rs itself
+`storage`, `allowsOpen` and `bluetooth` (without it the device chooser is refused, and the
+executor says so and offers the camera). With the patch in `host/patches/`, near-cli-rs itself
 gains `sign-with-near-signer-qr` (and `use-near-signer-qr` for the faucet-sponsored account
 creation), which shows the codes and takes the typed or pasted answer in place of a Ledger.
 `--signature-scheme ml-dsa-65` (near-cli-rs's existing option, asked for when missing) selects the
@@ -889,7 +895,9 @@ Verified on Linux (Swift 6.2 + swift-crypto):
 - **Python e2e tests.** All 20 pass, including fast mode over TCP and emulated BLE (checked on the wire). They check signed transactions byte for byte against near-api-js, and that the quantum-safe path signs a transaction, a delegate action and a message with ML-DSA-65 over the Ledger protocol; the universal account id and key handle match nearcore's and near-api-js's vectors.
 - **near-connect.** The real near-connect Ledger executor (fetched from GitHub) completed MTU
   negotiation, get version, get public key, transaction signing and NEP-413 signing over the
-  emulated BLE link.
+  emulated BLE link. The NEAR Signer executor's own Bluetooth transport passes its 5 tests against
+  the simulator's BLE packets: framing, chunking, status words, and classic and quantum-safe keys
+  and signatures.
 - **near-cli-rs 0.30.1.** Its `sign-later` output was signed through the host CLI and the
   simulator, and `near transaction print-transaction signed` decoded the result with the same hash.
 - **Camera transfer.** The JavaScript and Rust senders' frames, with 30% dropped and the rest
