@@ -6,6 +6,8 @@ import {
     COMPRESSED_FLAG,
     ML_DSA_65_FLAG,
     RESPONSE_PREFIX,
+    HELD_INDEXES_PER_FRAGMENT,
+    MAX_MIXED_DEGREE,
     Receiver,
     ResponseReceiver,
     Sender,
@@ -17,6 +19,7 @@ import {
     encodeRequest,
     encodeResponse,
     encodeResponseBytes,
+    fountainDegree,
     fountainIndexes,
     grouped,
     inflateRequest,
@@ -26,6 +29,7 @@ import {
     parseResponseBytes,
     pathBytes,
     responseText,
+    statusMessage,
 } from "./optical.mjs";
 import {
     accountIdForPublicKey,
@@ -39,6 +43,7 @@ import {
     isUniversalAccountId,
     keyOnlyStateInit,
     mlDsa65Handle,
+    nep413Nonce,
     nep413Payload,
     publicKeyBytes,
     publicKeyHandleBytes,
@@ -476,6 +481,39 @@ test("the key type is the instruction's bit 0x40, the path the same for both", (
     assert.equal(parseRequest(unknown), null);
 });
 
+test("borsh builders refuse what they would otherwise fill in", () => {
+    const publicKey = "ed25519:EHk3HArKPRpX7564aTMD7VJdbQRoWA9JvJaEvbta2iSz";
+    // An AddKey without a permission is not a full-access key.
+    assert.throws(() => actionBytes({ type: "AddKey", params: { publicKey } }), /AddKey needs a permission/);
+    assert.throws(
+        () => actionBytes({ type: "AddKey", params: { publicKey, accessKey: {} } }),
+        /AddKey needs a permission/,
+    );
+    assert.throws(
+        () => actionBytes({ type: "AddKey", params: { publicKey, accessKey: { permission: { methodNames: [] } } } }),
+        /AddKey needs a permission/,
+        "a function-call permission names its contract",
+    );
+    // Contract code is bytes, not missing and not an object turned into JSON.
+    assert.throws(() => actionBytes({ type: "DeployContract", params: {} }), /contract code as bytes/);
+    assert.throws(() => actionBytes({ type: "DeployContract", params: { code: { 0: 1 } } }), /contract code as bytes/);
+    assert.equal(actionBytes({ type: "DeployContract", params: { code: new Uint8Array([1, 2]).buffer } }).length, 7);
+    // A missing string is not an empty one.
+    assert.throws(() => actionBytes({ type: "FunctionCall", params: { args: {}, gas: "1", deposit: "0" } }), /string/);
+    assert.throws(() => actionBytes({ type: "DeleteAccount", params: {} }), /string/);
+    // NEP-413: the nonce is the app's 32 bytes, never zeros filled in; the recipient is required.
+    const nonce = randomBytes(32);
+    assert.deepEqual(nep413Nonce(nonce), nonce);
+    assert.deepEqual(nep413Nonce(Array.from(nonce)), nonce, "a Uint8Array that went through JSON");
+    assert.deepEqual(nep413Nonce(nonce.buffer), nonce);
+    for (const bad of [undefined, null, "", new Uint8Array(31), new Uint8Array(33), [256, ...new Array(31).fill(0)]]) {
+        assert.throws(() => nep413Nonce(bad), /no 32-byte nonce/);
+    }
+    assert.throws(() => nep413Payload({ message: "hi", nonce }), /names no recipient/);
+    assert.throws(() => nep413Payload({ message: "hi", recipient: "", nonce }), /names no recipient/);
+    assert.throws(() => nep413Payload({ recipient: "app.near", nonce }), /message is missing/);
+});
+
 test("frames round-trip through parseFrame", () => {
     const sender = new Sender(utf8("hello"), { sessionId: 0x01020304, fragmentSize: 4 });
     assert.equal(sender.fragmentCount, 2);
@@ -540,6 +578,66 @@ test("receiver handles one fragment and a large message", () => {
     assert.deepEqual(result.message, message);
 });
 
+test("receiver skips frames that mix more than 1024 fragments", () => {
+    // A hostile screen declares 65 535 one-byte fragments and holds up codes that mix thousands of
+    // them: they are skipped before their fragments are chosen, and narrow frames are still kept.
+    const count = 65535;
+    const sender = new Sender(new Uint8Array(count).fill(0x5a), { sessionId: 77, fragmentSize: 1 });
+    const receiver = new Receiver();
+    let wide = 0;
+    for (let s = count; wide < 20; s++) {
+        const degree = fountainDegree(77, s, count);
+        if (degree <= MAX_MIXED_DEGREE) continue;
+        if (wide < 3) assert.equal(fountainIndexes(77, s, count).length, degree);
+        assert.equal(receiver.receive(sender.frame(s)).kind, "duplicate");
+        wide += 1;
+    }
+    assert.equal(receiver.session.held, 0);
+    for (let s = count; ; s++) {
+        if (fountainDegree(77, s, count) !== 3) continue;
+        receiver.receive(sender.frame(s));
+        break;
+    }
+    assert.equal(receiver.session.held, 3, "a frame of a few fragments is kept");
+});
+
+test("receiver holds a bounded number of unknown fragment indexes", () => {
+    // Frames of up to 1024 fragments are kept while they fit, 16 indexes per fragment in all; past
+    // the budget the oldest go, here until twice the budget has been shown.
+    const heldOf = (receiver) => receiver.session.mixed.reduce((n, part) => n + part.indexes.size, 0);
+    const small = 2000;
+    const bounded = new Sender(new Uint8Array(small).fill(0x5a), { sessionId: 78, fragmentSize: 1 });
+    const other = new Receiver();
+    let shown = 0;
+    for (let s = small; shown <= 2 * HELD_INDEXES_PER_FRAGMENT * small; s++) {
+        const degree = fountainDegree(78, s, small);
+        if (degree <= 200 || degree > MAX_MIXED_DEGREE) continue;
+        other.receive(bounded.frame(s));
+        shown += degree;
+        assert.ok(other.session.held <= HELD_INDEXES_PER_FRAGMENT * small, `holds ${other.session.held}`);
+        assert.equal(other.session.held, heldOf(other));
+    }
+    assert.ok(other.session.held > HELD_INDEXES_PER_FRAGMENT * small - MAX_MIXED_DEGREE, "kept while they fit");
+});
+
+test("receiver bounds the mixed frames it keeps", () => {
+    // Fragments 0 and 1 never arrive directly, only mixed frames: many more than are kept.
+    const message = randomBytes(4000);
+    const sender = new Sender(message, { sessionId: 31, fragmentSize: 1000 });
+    const receiver = new Receiver();
+    receiver.receive(sender.frame(2));
+    receiver.receive(sender.frame(3));
+    let result;
+    for (let s = 4; s < 5000; s++) {
+        if (s % 4 < 2 && Math.floor(s / 4) % 2 === 0) continue; // fragments 0 and 1 in even blocks
+        result = receiver.receive(sender.frame(s));
+        assert.ok(receiver.session.mixed.length <= 16, "at most max(16, min(4K, 4096)) kept");
+        if (result.kind === "complete") break;
+    }
+    assert.equal(result.kind, "complete");
+    assert.deepEqual(result.message, message);
+});
+
 test("receiver rejects a corrupted message and ignores strays", () => {
     const sender = new Sender(randomBytes(300), { sessionId: 5, fragmentSize: 100 });
     const receiver = new Receiver();
@@ -596,6 +694,16 @@ test("requests and responses round-trip", () => {
     assert.equal(parseResponse(text.slice(0, -1) + (text.endsWith("A") ? "B" : "A")), null, "a typo fails the CRC");
     assert.equal(parseResponse(encodeResponse({ sessionId: 1, status: 0xb005 })).status, 0xb005);
     assert.equal(parseResponse(encodeResponse({ sessionId: 1, status: 0xb005 })).result.length, 0);
+    // A message that isn't a request gets a status of its own, which the executor shows.
+    for (const [status, words] of [
+        [0x6d00, "doesn't know this request"],
+        [0xb00b, "bad derivation path"],
+        [0x6a80, "invalid data"],
+    ]) {
+        assert.equal(parseResponse(encodeResponse({ sessionId: 2, status })).status, status);
+        assert.match(statusMessage(status), new RegExp(words));
+    }
+    assert.equal(statusMessage(0x1234), "status 1234");
 });
 
 test("compressed payloads: flag, length, inflate, and never for a public key", () => {

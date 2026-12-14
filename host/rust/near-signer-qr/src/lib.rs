@@ -282,18 +282,8 @@ pub fn fountain_indexes(session_id: u32, sequence: u32, fragment_count: usize) -
     if (sequence / count) % 2 == 0 {
         return vec![(sequence % count) as usize];
     }
-    let mut state = session_id ^ sequence.wrapping_mul(0x9E37_79B9);
-    if state == 0 {
-        state = 0x9E37_79B9;
-    }
-    let mut next = move || {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        state
-    };
-    let u = u64::from(next());
-    let degree = ((u64::from(u32::MAX) / ((1u64 << 32) - u)) as usize + 1).min(fragment_count);
+    let mut next = fountain_generator(session_id, sequence);
+    let degree = soliton_degree(next(), fragment_count);
     // Only the swapped positions of 0..fragment_count are kept, so a large transfer doesn't
     // allocate the whole array per frame.
     let mut swapped: HashMap<usize, usize> = HashMap::new();
@@ -307,6 +297,35 @@ pub fn fountain_indexes(session_id: u32, sequence: u32, fragment_count: usize) -
         chosen.push(at_j);
     }
     chosen
+}
+
+/// How many fragments frame `sequence` mixes, from the generator's first draw only: cheap even
+/// when the frame mixes thousands.
+pub fn fountain_degree(session_id: u32, sequence: u32, fragment_count: usize) -> usize {
+    assert!(fragment_count > 0, "a transfer has at least one fragment");
+    if (sequence / fragment_count as u32) % 2 == 0 {
+        return 1;
+    }
+    soliton_degree(fountain_generator(session_id, sequence)(), fragment_count)
+}
+
+/// xorshift32, seeded so that both sides derive the same sequence.
+fn fountain_generator(session_id: u32, sequence: u32) -> impl FnMut() -> u32 {
+    let mut state = session_id ^ sequence.wrapping_mul(0x9E37_79B9);
+    if state == 0 {
+        state = 0x9E37_79B9;
+    }
+    move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    }
+}
+
+/// Ideal soliton distribution: half the mixed frames combine 2 fragments, a sixth 3, and so on.
+fn soliton_degree(u: u32, fragment_count: usize) -> usize {
+    ((u64::from(u32::MAX) / ((1u64 << 32) - u64::from(u))) as usize + 1).min(fragment_count)
 }
 
 #[derive(Debug)]
@@ -388,6 +407,7 @@ fn status_message(status: u16) -> &'static str {
         0xB00D => "the transaction's key is not the phone's key at that path",
         0x5515 => "no key on the phone",
         0x6A80 => "invalid data",
+        0x6D00 => "the phone doesn't know this request",
         0x6601 => "the phone is busy with another request",
         _ => "unknown status word",
     }
@@ -634,6 +654,18 @@ struct Mixed {
     data: Vec<u8>,
 }
 
+/// Unknown fragment indexes the kept mixed frames may hold in all, per fragment of the message.
+/// Each costs a set entry, so without a budget a hostile screen could declare 65 535 one-byte
+/// fragments and show frames mixing tens of thousands of them: gigabytes across the kept frames.
+/// An honest transfer stays far below it (frames mix about ln K fragments on average).
+const HELD_INDEXES_PER_FRAGMENT: usize = 16;
+
+/// A mixed frame of more fragments than this is skipped before they are chosen, as in the phone's
+/// receiver: choosing them costs a map and a set that size at every read of a code a hostile
+/// screen can hold still. Under the ideal soliton about 0.1% of mixed frames mix more, and they
+/// almost never peel.
+const MAX_MIXED_DEGREE: usize = 1024;
+
 /// The receiving side (the phone's for a request, the computer's for a multi-code answer, or a
 /// test's): fed the text of every QR code seen, it recovers the message by peeling. Mirrors the
 /// Swift receiver rule for rule.
@@ -643,6 +675,8 @@ pub struct Receiver {
     known: Vec<Option<Vec<u8>>>,
     known_count: usize,
     mixed: Vec<Mixed>,
+    /// Unknown fragment indexes held across `mixed`.
+    held_indexes: usize,
     finished: bool,
     progress: Option<Progress>,
     other_session_id: Option<u32>,
@@ -670,6 +704,7 @@ impl Receiver {
             known: Vec::new(),
             known_count: 0,
             mixed: Vec::new(),
+            held_indexes: 0,
             finished: false,
             progress: None,
             other_session_id: None,
@@ -747,6 +782,7 @@ impl Receiver {
         self.known = vec![None; count];
         self.known_count = 0;
         self.mixed.clear();
+        self.held_indexes = 0;
         self.finished = false;
         self.update_progress();
     }
@@ -756,6 +792,9 @@ impl Receiver {
             Some(session) => (session.id, session.count),
             None => return Outcome::NotAFrame,
         };
+        if fountain_degree(id, frame.sequence, count) > MAX_MIXED_DEGREE {
+            return Outcome::Duplicate;
+        }
         let mut data = frame.data;
         let mut unknown = HashSet::new();
         for index in fountain_indexes(id, frame.sequence, count) {
@@ -776,11 +815,17 @@ impl Receiver {
                 if self.mixed.iter().any(|entry| entry.unknown == unknown) {
                     return Outcome::Duplicate;
                 }
-                // Bounded: a hostile or very long stream can't grow memory without end.
+                // Bounded: a hostile or very long stream can't grow memory without end. The
+                // oldest frames go first, to keep at most 4096 frames and the budget of unknown
+                // indexes.
                 let cap = (4 * count).clamp(16, 4096);
-                if self.mixed.len() >= cap {
-                    self.mixed.remove(0);
+                let budget = HELD_INDEXES_PER_FRAGMENT * count;
+                while !self.mixed.is_empty()
+                    && (self.mixed.len() >= cap || self.held_indexes + unknown.len() > budget)
+                {
+                    self.held_indexes -= self.mixed.remove(0).unknown.len();
                 }
+                self.held_indexes += unknown.len();
                 self.mixed.push(Mixed { unknown, data });
             }
         }
@@ -795,6 +840,7 @@ impl Receiver {
             .expect("session");
         self.finished = true;
         self.mixed.clear();
+        self.held_indexes = 0;
         let mut message: Vec<u8> = Vec::with_capacity(count * fragment_size);
         for fragment in &self.known {
             message.extend_from_slice(fragment.as_ref().expect("every fragment is known"));
@@ -824,8 +870,10 @@ impl Receiver {
                     remaining.push(entry);
                     continue;
                 }
+                self.held_indexes -= 1;
                 xor_into(&mut entry.data, &solved_data);
                 if entry.unknown.len() == 1 {
+                    self.held_indexes -= 1;
                     let next = *entry.unknown.iter().next().expect("one unknown");
                     if self.known[next].is_none() {
                         self.known[next] = Some(entry.data);
@@ -838,6 +886,19 @@ impl Receiver {
             }
             self.mixed = remaining;
         }
+    }
+
+    /// Unknown fragment indexes held across the kept mixed frames (for tests of the bound).
+    #[cfg(test)]
+    fn held_indexes(&self) -> usize {
+        debug_assert_eq!(
+            self.held_indexes,
+            self.mixed
+                .iter()
+                .map(|entry| entry.unknown.len())
+                .sum::<usize>()
+        );
+        self.held_indexes
     }
 
     fn update_progress(&mut self) {
@@ -2234,6 +2295,74 @@ mod tests {
         let mut receiver = Receiver::new();
         let (received, _) = transfer(&sender, &mut receiver, 0, |s| s % 5 != 2);
         assert_eq!(received, bytes);
+    }
+
+    /// A hostile screen declares 65 535 one-byte fragments and holds up codes that mix thousands
+    /// of them: they are skipped before their fragments are chosen, and a frame of a few
+    /// fragments is still kept.
+    #[test]
+    fn frames_mixing_thousands_of_fragments_are_skipped() {
+        let count = 65_535;
+        let sender = Sender::new(vec![0x5A; count], 77, 1).unwrap();
+        let mut receiver = Receiver::new();
+        let wide: Vec<u32> = (count as u32..)
+            .filter(|&sequence| fountain_degree(77, sequence, count) > MAX_MIXED_DEGREE)
+            .take(20)
+            .collect();
+        for &sequence in wide.iter().take(3) {
+            assert_eq!(
+                fountain_indexes(77, sequence, count).len(),
+                fountain_degree(77, sequence, count)
+            );
+        }
+        for &sequence in &wide {
+            assert_eq!(
+                receiver.receive(&sender.frame(sequence)),
+                Outcome::Duplicate
+            );
+        }
+        assert_eq!(receiver.held_indexes(), 0);
+        let narrow = (count as u32..)
+            .find(|&sequence| fountain_degree(77, sequence, count) == 3)
+            .unwrap();
+        receiver.receive(&sender.frame(narrow));
+        assert_eq!(
+            receiver.held_indexes(),
+            3,
+            "a frame of a few fragments is kept"
+        );
+    }
+
+    /// Frames of up to 1024 fragments are kept while they fit: at most 16 unknown indexes per
+    /// fragment in all, the oldest frames going first.
+    #[test]
+    fn mixed_frames_are_bounded_by_their_unknown_indexes() {
+        let count = 4096;
+        let budget = HELD_INDEXES_PER_FRAGMENT * count;
+        let sender = Sender::new(vec![0x5A; count], 78, 1).unwrap();
+        let mut receiver = Receiver::new();
+        let mut fed = 0;
+        // Odd blocks of K frames are the mixed ones; nothing is known, so nothing peels.
+        let mixed = (1..40u32)
+            .step_by(2)
+            .flat_map(|block| block * count as u32..(block + 1) * count as u32);
+        for sequence in mixed {
+            let degree = fountain_degree(78, sequence, count);
+            if !(100..=MAX_MIXED_DEGREE).contains(&degree) {
+                continue;
+            }
+            receiver.receive(&sender.frame(sequence));
+            fed += degree;
+            assert!(receiver.held_indexes() <= budget, "sequence {sequence}");
+            if fed > budget {
+                break;
+            }
+        }
+        assert!(fed > budget, "the frames fed exceed the budget");
+        assert!(
+            receiver.held_indexes() > budget - MAX_MIXED_DEGREE,
+            "kept while they fit"
+        );
     }
 
     #[test]

@@ -145,23 +145,39 @@ export function fountainIndexes(sessionId, sequence, fragmentCount) {
     // Even blocks of K frames carry the fragments in order, so every fragment passes by within 2K
     // frames whenever the phone starts watching; odd blocks mix them to fill in what was missed.
     if (Math.floor(sequence / fragmentCount) % 2 === 0) return [sequence % fragmentCount];
-    let x = ((sessionId >>> 0) ^ Math.imul(sequence, 0x9e3779b9)) >>> 0;
-    if (x === 0) x = 0x9e3779b9;
-    const next = () => {
-        x ^= x << 13;
-        x ^= x >>> 17;
-        x ^= x << 5;
-        x >>>= 0;
-        return x;
-    };
-    const u = next();
-    const degree = Math.min(Math.floor((2 ** 32 - 1) / (2 ** 32 - u)) + 1, fragmentCount);
+    const next = fountainGenerator(sessionId, sequence);
+    const degree = solitonDegree(next(), fragmentCount);
     const indexes = Array.from({ length: fragmentCount }, (_, i) => i);
     for (let i = 0; i < degree; i++) {
         const j = i + (next() % (fragmentCount - i));
         [indexes[i], indexes[j]] = [indexes[j], indexes[i]];
     }
     return indexes.slice(0, degree);
+}
+
+/// How many fragments frame `sequence` mixes, from the generator's first draw only: cheap even
+/// when the frame mixes thousands.
+export function fountainDegree(sessionId, sequence, fragmentCount) {
+    if (Math.floor(sequence / fragmentCount) % 2 === 0) return 1;
+    return solitonDegree(fountainGenerator(sessionId, sequence)(), fragmentCount);
+}
+
+/// xorshift32, seeded so that both sides derive the same sequence.
+function fountainGenerator(sessionId, sequence) {
+    let x = ((sessionId >>> 0) ^ Math.imul(sequence, 0x9e3779b9)) >>> 0;
+    if (x === 0) x = 0x9e3779b9;
+    return () => {
+        x ^= x << 13;
+        x ^= x >>> 17;
+        x ^= x << 5;
+        x >>>= 0;
+        return x;
+    };
+}
+
+/// Ideal soliton distribution: half the mixed frames combine 2 fragments, a sixth 3, and so on.
+function solitonDegree(u, fragmentCount) {
+    return Math.min(Math.floor((2 ** 32 - 1) / (2 ** 32 - u)) + 1, fragmentCount);
 }
 
 function xorInto(target, source) {
@@ -256,6 +272,18 @@ export function parseFrame(text, prefix = FRAME_PREFIX) {
     return frame;
 }
 
+/// Unknown fragment indexes the kept mixed frames may hold in all, per fragment of the message,
+/// as in the phone's receiver: without a budget a hostile screen could declare 65 535 one-byte
+/// fragments and show frames mixing tens of thousands of them. An honest transfer stays far below
+/// it (frames mix about ln K fragments on average).
+export const HELD_INDEXES_PER_FRAGMENT = 16;
+
+/// A mixed frame of more fragments than this is skipped before they are chosen, as in the phone's
+/// receiver: choosing them walks all the fragments, at every read of a code a hostile screen can
+/// hold still. Under the ideal soliton about 0.1% of mixed frames mix more, and they almost never
+/// peel.
+export const MAX_MIXED_DEGREE = 1024;
+
 /// Collects frames and recovers the message by peeling: a mixed frame whose other fragments are
 /// known yields the missing one, which may in turn resolve earlier mixed frames. `prefix` picks
 /// the frames it reads: requests (`NS1:`, the default) or the phone's answers (`NSR1:`).
@@ -302,6 +330,9 @@ export class Receiver {
             return { kind: "invalid", reason: "header" };
         }
         if (session.seen.has(frame.sequence)) return { kind: "duplicate", ...this.progress };
+        if (fountainDegree(session.sessionId, frame.sequence, session.fragmentCount) > MAX_MIXED_DEGREE) {
+            return { kind: "duplicate", ...this.progress };
+        }
         session.seen.add(frame.sequence);
         this.add(fountainIndexes(session.sessionId, frame.sequence, session.fragmentCount), frame.data);
         if (session.known.size < session.fragmentCount) return { kind: "progress", ...this.progress };
@@ -319,6 +350,8 @@ export class Receiver {
         }
         session.complete = true;
         session.message = message;
+        session.mixed = [];
+        session.held = 0;
         return { kind: "complete", message };
     }
 
@@ -343,6 +376,7 @@ export class Receiver {
             fragmentCount: frame.fragmentCount,
             known: new Map(),
             mixed: [],
+            held: 0, // unknown fragment indexes across `mixed`
             seen: new Set(),
             complete: false,
             message: null,
@@ -360,7 +394,18 @@ export class Receiver {
         }
         if (part.indexes.size === 0) return;
         if (part.indexes.size > 1) {
+            // Bounded: a hostile or very long stream can't grow memory without end. The oldest
+            // frames go first, to keep at most 4096 frames and the budget of unknown indexes.
+            const cap = Math.max(16, Math.min(4 * session.fragmentCount, 4096));
+            const budget = HELD_INDEXES_PER_FRAGMENT * session.fragmentCount;
+            while (
+                session.mixed.length > 0 &&
+                (session.mixed.length >= cap || session.held + part.indexes.size > budget)
+            ) {
+                session.held -= session.mixed.shift().indexes.size;
+            }
             session.mixed.push(part);
+            session.held += part.indexes.size;
             return;
         }
         const solved = [[part.indexes.values().next().value, part.data]];
@@ -372,7 +417,9 @@ export class Receiver {
                 if (!other.indexes.has(index)) return true;
                 xorInto(other.data, fragment);
                 other.indexes.delete(index);
+                session.held -= 1;
                 if (other.indexes.size === 1) {
+                    session.held -= 1;
                     solved.push([other.indexes.values().next().value, other.data]);
                     return false;
                 }
@@ -557,6 +604,7 @@ export const STATUS_MESSAGES = {
     0xb00d: "the transaction's key is not the phone's key at that path",
     0x5515: "no key on the phone",
     0x6a80: "invalid data",
+    0x6d00: "the phone doesn't know this request",
     0x6601: "the phone is busy with another request",
 };
 
