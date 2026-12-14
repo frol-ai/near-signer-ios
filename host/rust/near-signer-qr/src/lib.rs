@@ -1911,8 +1911,7 @@ pub mod terminal {
         }
     }
 
-    const INSTRUCTIONS: &str =
-        "Phone: open NEAR Signer, tap \"Scan from computer\", point it here. \
+    const INSTRUCTIONS: &str = "Phone: open NEAR Signer, tap \"Scan Code\", point it here. \
                                 Type or paste its answer below.";
     const HINT: &str =
         "A taller window or a smaller font (⌘-) gives bigger codes and a faster transfer.";
