@@ -68,8 +68,8 @@ struct LockView: View {
 }
 
 /// The app icon as it appears on the Home Screen, in the light or dark version to match the
-/// app's appearance. The image set holds the same artwork as the app icon
-/// (scripts/gen-app-icon.py writes both).
+/// app's appearance. The image set is rendered from AppIcon.icon, rounded corners included
+/// (scripts/render-app-mark.sh).
 struct AppMark: View {
     let size: CGFloat
 
@@ -78,8 +78,6 @@ struct AppMark: View {
             .resizable()
             .scaledToFit()
             .frame(width: size, height: size)
-            // The Home Screen's corner shape.
-            .clipShape(RoundedRectangle(cornerRadius: size * 0.225, style: .continuous))
             .accessibilityHidden(true)
     }
 }

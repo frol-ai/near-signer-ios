@@ -118,8 +118,9 @@ host/optical/                 camera transfer for computers: codec, terminal CLI
                               near-connect executor (built into one file by scripts/), SHA3-256
                               for ML-DSA-65 key handles and universal account ids
 host/rust/near-signer-qr/     the same for Rust tools (near-cli-rs): crate + `near-signer-qr` binary
-scripts/                      test-all.sh, format.sh, fixture regeneration, app icon generator
-                              (NEAR symbol from the near.org site header), token icon renderer
+scripts/                      test-all.sh, format.sh, fixture regeneration, token icon renderer,
+                              the app icon as shown inside the app (render-app-mark.sh, from
+                              iOS/NearSigner/AppIcon.icon, an Icon Composer file)
 .github/                      CI, crate release and Claude review workflows, Dependabot settings,
                               CODEOWNERS (release-plz.toml configures the crate release)
 ```
