@@ -1389,6 +1389,32 @@ async function promptForAccount(network, publicKey, ownAccountId, named, lookedU
     });
 }
 
+/// Copies a text field's whole text, from a click; false when the browser refuses. near-connect's
+/// sandbox has no Clipboard API (its permission is the manifest's to give, and the iframe's origin
+/// is opaque), but the older copy command works there.
+async function copyFrom(field) {
+    field.focus();
+    field.select();
+    try {
+        if (document.execCommand("copy")) return true;
+    } catch {
+        // Not in this browser: the Clipboard API, then.
+    }
+    try {
+        await navigator.clipboard.writeText(field.value);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/// What to do when the copy button can't: the address is already selected.
+function copyByHand() {
+    if (isTouchDevice()) return "Touch and hold the address, then tap Copy.";
+    const keys = /Mac/.test(navigator.platform) ? "⌘C" : "Ctrl+C";
+    return `Your browser blocked the button. Press ${keys} to copy the address.`;
+}
+
 /// A universal account that does not exist yet: its first deposit creates it. The id is there to
 /// copy; "Check again" resolves once the person says the deposit was sent (the caller looks the
 /// account up again), Cancel rejects with the explanation.
@@ -1405,19 +1431,21 @@ async function promptForDeposit(network, accountId) {
             </ol>
             <textarea id="account" class="copyable" rows="2" readonly aria-label="The account's address" style="margin-top:14px">${escapeHtml(accountId)}</textarea>
             <button class="btn quiet" id="copy" type="button">Copy the address</button>
-            <p class="error" id="error" aria-live="polite"></p>
+            <p class="progress" id="note" aria-live="polite"></p>
             <div class="spacer"></div>
             <button class="btn" id="check" type="button">I've sent it</button>
         `);
+        let copied = null;
         $("copy").addEventListener("click", async () => {
-            $("account").select();
-            try {
-                await navigator.clipboard.writeText(accountId);
-                $("copy").textContent = "Copied";
-            } catch {
-                // No clipboard in this sandbox: the id is selected, for the keyboard.
-                $("error").textContent = "The id is selected: copy it with the keyboard.";
-            }
+            const done = await copyFrom($("account"));
+            $("note").textContent = done ? "" : copyByHand();
+            $("copy").textContent = done ? "Copied" : "Copy the address";
+            clearTimeout(copied);
+            if (!done) return;
+            copied = setTimeout(() => {
+                const button = $("copy");
+                if (button) button.textContent = "Copy the address";
+            }, 2000);
         });
         $("check").addEventListener("click", () => resolve());
         $("cancel").addEventListener("click", () =>
