@@ -1,7 +1,8 @@
 // ESLint for host/optical: the shared modules run in browsers and in Node, the CLI and the tests
-// in Node, and executor/main.js and executor/camera.js as plain scripts inside their bundles, where
-// the modules' exports are plain top-level names (scripts/build-optical-executor.mjs). Run with `npm run lint`;
-// scripts/format.sh --check runs it too.
+// in Node, and executor/main.js, executor/ble.js and executor/camera.js as plain scripts inside
+// their bundles, where the modules' exports and the scripts' top-level names are plain names in
+// scope (scripts/build-optical-executor.mjs). Run with `npm run lint`; scripts/format.sh --check
+// runs it too.
 import fs from "node:fs";
 import js from "@eslint/js";
 import globals from "globals";
@@ -22,6 +23,14 @@ function exportedNames(file) {
             );
     }
     return Object.fromEntries(names.filter(Boolean).map((name) => [name, "readonly"]));
+}
+
+/// The top-level names a plain script declares, in scope for what the bundle puts after it.
+function declaredNames(file) {
+    const source = fs.readFileSync(new URL(file, import.meta.url), "utf8");
+    const names = [];
+    for (const match of source.matchAll(/^(?:async function|function|const|let|class) (\w+)/gm)) names.push(match[1]);
+    return Object.fromEntries(names.map((name) => [name, "readonly"]));
 }
 
 export default [
@@ -60,10 +69,19 @@ export default [
                 ...globals.browser,
                 qrcode: "readonly", // vendor/qrcode-generator.js, bundled first
                 ...exportedNames("./optical.mjs"),
+                ...exportedNames("./sha3.mjs"),
                 ...exportedNames("./borsh.mjs"),
                 ...exportedNames("./qr.mjs"),
                 ...exportedNames("./scan.mjs"),
+                ...declaredNames("./executor/ble.js"),
             },
+        },
+    },
+    {
+        files: ["executor/ble.js"],
+        languageOptions: {
+            sourceType: "script",
+            globals: { ...globals.browser, ...exportedNames("./optical.mjs") },
         },
     },
     {

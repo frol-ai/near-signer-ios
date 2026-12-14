@@ -49,13 +49,13 @@ PRIORITY CHECKS (report only if found):
 
 ### 6. Host tools (`host/`)
 
-- `near-signer-host` (Python) uses the standard library only (`bleak` for Bluetooth); it verifies returned signatures, including NEP-366, before trusting them.
+- `near-signer-host` (Python) uses the standard library only (`bleak` for Bluetooth); it verifies returned ed25519 signatures, including NEP-366, before trusting them (ML-DSA-65 ones are reported `verified: false`; the standard library has no ML-DSA).
 - The near-connect compat harness pins the upstream executor commit; changes to it must still exercise real upstream code.
 
 ### 7. CI gates (do not run them)
 
 CI (`.github/workflows/ci.yml`) runs on every PR. Use this only to flag code that will fail it:
-- `scripts/format.sh --check`: SwiftFormat 0.63.0 (`.swiftformat`, layout only), Ruff 0.16.9 (`ruff.toml`), Prettier 3.9.9 on JavaScript, ShellCheck on `scripts/*.sh` and `.github/scripts/*.sh`.
+- `scripts/format.sh --check`: SwiftFormat 0.64.7 (`.swiftformat`, layout only), Ruff 0.17.6 (`ruff.toml`), Prettier 3.10.1 on JavaScript, ShellCheck on `scripts/*.sh` and `.github/scripts/*.sh`.
 - Fixtures: `scripts/regenerate-fixtures.sh` must reproduce `Tests/NearSignerCoreTests/Fixtures.swift` and `host/python/test_fixtures.json` from near-api-js. Hand-edited fixtures fail.
 - `scripts/test-all.sh` on Linux (swift-crypto) and macOS (CryptoKit): Swift tests, Python e2e against `near-signer-sim`, near-connect's executor over emulated BLE. Core code must build on Linux: no Apple-only frameworks in `Sources/NearSignerCore`.
 - `xcodebuild` builds the app for the Simulator and for iPhone (unsigned). New app files need no `project.pbxproj` edit (synchronized folder), but a changed build setting must also change in `iOS/project.yml`.

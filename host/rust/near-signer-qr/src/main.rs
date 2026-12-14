@@ -1,26 +1,34 @@
 //! Signs with NEAR Signer through the phone's camera, from a terminal: the request is shown as a
-//! loop of QR codes, the phone answers with one QR code whose text is typed back here. The same
-//! commands and options as host/optical/near-signer-qr.mjs, so either drives the repository's
-//! end-to-end test.
+//! loop of QR codes, the phone answers with one QR code whose text is typed (or pasted) back
+//! here. The same commands and options as host/optical/near-signer-qr.mjs, so either drives the
+//! repository's end-to-end test. The phone's key is ed25519 or ML-DSA-65; the answer's length
+//! says which, and keys print as `ed25519:…` or `ml-dsa-65:…` with the account they control
+//! (`accountId`: the hex implicit account, or the universal account of an ML-DSA-65 key).
 //!
-//!   near-signer-qr pubkey [--path m/44'/397'/0'/0'/1']
-//!   near-signer-qr sign-tx --tx BASE64 [--path …] [--public-key ed25519:…]
-//!   near-signer-qr sign-message --payload BASE64 [--path …] [--public-key ed25519:…]
-//!   near-signer-qr sign-delegate --delegate BASE64 [--path …] [--public-key ed25519:…]
+//!   near-signer-qr pubkey [--path m/44'/397'/0'/0'/1'] [--key-type ed25519|ml-dsa-65]
+//!   near-signer-qr sign-tx --tx BASE64 [--path …] [--key-type …] [--public-key ed25519:…|ml-dsa-65:…]
+//!   near-signer-qr sign-message --payload BASE64 [--path …] [--key-type …] [--public-key …]
+//!   near-signer-qr sign-delegate --delegate BASE64 [--path …] [--key-type …] [--public-key …]
 //!   near-signer-qr verify --response TEXT --session-id HEX [--tx|--payload|--delegate BASE64] [--public-key …]
 //!   near-signer-qr receive            reads frame texts from standard input, prints the request
+//!                                     (`NS1:` frames) or the answer (`NSR1:` frames)
 //!
-//! Display options: --fragment-size N (default: the largest of 220, 160, 120, 80, 50 that fits the
-//! terminal), --fps N (default 20), --codes N (codes side by side; default: what fits), --no-compress (send
-// the payload as is; by default a payload that shrinks under DEFLATE is sent compressed).
-// --tx-file, --payload-file, --delegate-file PATH read the base64 from a file (a deployment is too
-// long for an argument)., --invert (dark text on a light terminal), --session-id HEX.
+//! --key-type picks the phrase's tree at the path: ed25519, or ML-DSA-65 (NEP-649, the same
+//! paths). sign-tx and sign-delegate default to the type of the key the transaction or delegate
+//! action names; pubkey and sign-message to the type of --public-key, else ed25519.
+//!
+//! Display options: --fragment-size N (default: the largest code that fits the terminal), --fps N
+//! (default 20), --codes N (codes side by side; default: what fits), --no-compress (send the
+//! payload as is; by default a payload that shrinks under DEFLATE is sent compressed), --invert
+//! (dark text on a light terminal), --session-id HEX. --tx-file, --payload-file and
+//! --delegate-file PATH read the base64 from a file (a deployment is too long for an argument).
 //! Test options (no animation): --frames-out N prints N frame texts, one per line, from
 //! --start S (default 0), dropping each with probability --loss P (--seed N) and, with --shuffle,
 //! permuting them within windows of 8. Pipe them into `near-signer-sim optical`.
 
 use near_signer_qr::{
-    base58, base64, terminal, Kind, Outcome, Receiver, Request, Response, Sender,
+    base58, base64, terminal, KeyType, Kind, Outcome, Receiver, Request, Response, ResultKind,
+    Sender, RESPONSE_FRAME_PREFIX,
 };
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -89,15 +97,21 @@ fn usage(message: &str) -> ExitCode {
 /// What to send, and how to check the answer.
 struct Job {
     request: Request,
-    /// The key the answer is checked against: given, or read from the transaction or delegate action.
-    public_key: Option<[u8; 32]>,
+    /// The key the answer is checked against, when given with `--public-key`: 32 bytes
+    /// (ed25519) or 1952 (ML-DSA-65). Otherwise it is read from the transaction or delegate
+    /// action once the answer says which key type to look for.
+    public_key: Option<Vec<u8>>,
 }
 
-fn public_key_bytes(text: &str) -> Result<[u8; 32], String> {
-    let encoded = text.strip_prefix("ed25519:").unwrap_or(text);
+/// `ed25519:…`, `ml-dsa-65:…` or bare base58; the length tells the type.
+fn public_key_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let encoded = text
+        .strip_prefix("ed25519:")
+        .or_else(|| text.strip_prefix("ml-dsa-65:"))
+        .unwrap_or(text);
     base58::decode(encoded)
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-        .ok_or_else(|| format!("not an ed25519 public key: {text}"))
+        .filter(|bytes| KeyType::from_public_key_length(bytes.len()).is_some())
+        .ok_or_else(|| format!("not an ed25519 or ML-DSA-65 public key: {text}"))
 }
 
 /// `--NAME BASE64`, or `--NAME-file PATH` for a file holding the base64 (a contract deployment is
@@ -113,48 +127,96 @@ fn base64_option(options: &Options, name: &str) -> Result<Vec<u8>, String> {
     base64::decode(text.trim()).ok_or_else(|| format!("--{name} is not base64"))
 }
 
-/// The ed25519 key a borsh Transaction names (after the signer id), or None for another key type.
-fn transaction_public_key(tx: &[u8]) -> Option<[u8; 32]> {
+/// The key a borsh Transaction names (after the signer id), with its type, or None for a key
+/// type NEAR Signer doesn't hold (secp256k1).
+fn transaction_public_key(tx: &[u8]) -> Option<(KeyType, Vec<u8>)> {
     let id_len = u32::from_le_bytes(tx.get(0..4)?.try_into().ok()?) as usize;
     let offset = 4 + id_len;
-    (*tx.get(offset)? == 0)
-        .then(|| tx.get(offset + 1..offset + 33)?.try_into().ok())
-        .flatten()
+    let key_type = KeyType::from_tag(*tx.get(offset)?)?;
+    let key = tx.get(offset + 1..offset + 1 + key_type.public_key_length())?;
+    Some((key_type, key.to_vec()))
 }
 
-/// The ed25519 key a borsh DelegateAction names (its last field), or None for another key type.
-fn delegate_public_key(delegate: &[u8]) -> Option<[u8; 32]> {
-    let len = delegate.len();
-    (len >= 33 && delegate[len - 33] == 0)
-        .then(|| delegate[len - 32..].try_into().ok())
-        .flatten()
+/// The key of `key_type` a borsh DelegateAction names (its last field), or None if its tag isn't
+/// there. The type comes from the answer: a delegate action is not parsed further, so the key
+/// is found by its length from the end.
+fn delegate_public_key(delegate: &[u8], key_type: KeyType) -> Option<Vec<u8>> {
+    let tagged = 1 + key_type.public_key_length();
+    let start = delegate.len().checked_sub(tagged)?;
+    (delegate[start] == key_type.tag()).then(|| delegate[start + 1..].to_vec())
+}
+
+/// The type of the key a borsh DelegateAction names. The action is not parsed further, so the key
+/// is found by its tag and length from the end: when both an ed25519 and an ML-DSA-65 key would
+/// fit (1 action in 256 for an ML-DSA-65 key), the type must be given.
+fn delegate_key_type(delegate: &[u8]) -> Result<Option<KeyType>, String> {
+    let fits: Vec<KeyType> = [KeyType::Ed25519, KeyType::MlDsa65]
+        .into_iter()
+        .filter(|&key_type| delegate_public_key(delegate, key_type).is_some())
+        .collect();
+    match fits.as_slice() {
+        [] => Ok(None),
+        [key_type] => Ok(Some(*key_type)),
+        _ => Err(
+            "the delegate action's key reads as both ed25519 and ML-DSA-65; pass --key-type".into(),
+        ),
+    }
+}
+
+/// The type of the key the payload names (a transaction or a delegate action), which is the
+/// tree the phone must sign with. None for a message, or when no key of a held type is found.
+fn payload_key_type(kind: Kind, payload: &[u8]) -> Result<Option<KeyType>, String> {
+    match kind {
+        Kind::Transaction => Ok(transaction_public_key(payload).map(|(key_type, _)| key_type)),
+        Kind::Nep366 => delegate_key_type(payload),
+        Kind::Nep413 | Kind::PublicKey => Ok(None),
+    }
+}
+
+/// The key of `key_type` the payload names, for checking the signature when none was given.
+fn payload_public_key(kind: Kind, payload: &[u8], key_type: KeyType) -> Option<Vec<u8>> {
+    match kind {
+        Kind::Transaction => {
+            let (named, key) = transaction_public_key(payload)?;
+            (named == key_type).then_some(key)
+        }
+        Kind::Nep366 => delegate_public_key(payload, key_type),
+        Kind::Nep413 | Kind::PublicKey => None,
+    }
 }
 
 fn build_job(command: &str, options: &Options) -> Result<Job, String> {
     let path = options.value("path").unwrap_or(DEFAULT_PATH);
-    let given = options
+    let public_key = options
         .value("public-key")
         .map(public_key_bytes)
         .transpose()?;
-    let (kind, payload, derived) = match command {
-        "pubkey" => (Kind::PublicKey, Vec::new(), None),
-        "sign-tx" => {
-            let tx = base64_option(options, "tx")?;
-            let key = transaction_public_key(&tx);
-            (Kind::Transaction, tx, key)
-        }
-        "sign-message" => (Kind::Nep413, base64_option(options, "payload")?, None),
-        "sign-delegate" => {
-            let delegate = base64_option(options, "delegate")?;
-            let key = delegate_public_key(&delegate);
-            (Kind::Nep366, delegate, key)
-        }
+    let (kind, payload) = match command {
+        "pubkey" => (Kind::PublicKey, Vec::new()),
+        "sign-tx" => (Kind::Transaction, base64_option(options, "tx")?),
+        "sign-message" => (Kind::Nep413, base64_option(options, "payload")?),
+        "sign-delegate" => (Kind::Nep366, base64_option(options, "delegate")?),
         other => return Err(format!("unknown command: {other}")),
     };
-    let request = Request::new(kind, path, payload).map_err(|error| error.to_string())?;
+    // The tree to ask: --key-type, else the type of the key the payload names, else that of
+    // --public-key, else ed25519.
+    let key_type = match options.value("key-type") {
+        Some(name) => KeyType::from_name(name)
+            .ok_or_else(|| format!("--key-type is ed25519 or ml-dsa-65, not {name}"))?,
+        None => payload_key_type(kind, &payload)?
+            .or_else(|| {
+                public_key
+                    .as_deref()
+                    .and_then(|key| KeyType::from_public_key_length(key.len()))
+            })
+            .unwrap_or(KeyType::Ed25519),
+    };
+    let request = Request::new(kind, path, payload)
+        .map_err(|error| error.to_string())?
+        .with_key_type(key_type);
     Ok(Job {
         request,
-        public_key: given.or(derived),
+        public_key,
     })
 }
 
@@ -207,26 +269,54 @@ fn report(response: &Response, job: &Job, session_id: u32) -> Result<ExitCode, S
         return Ok(ExitCode::from(1));
     }
     if job.request.kind == Kind::PublicKey {
-        let key = response
-            .public_key()
-            .ok_or("the response does not hold a 32-byte public key")?;
+        let key = match response.result_kind() {
+            Some(ResultKind::PublicKey(_)) => response.public_key_bytes().expect("a key"),
+            _ => return Err("the response does not hold a public key (32 or 1952 bytes)".into()),
+        };
+        let key_type = KeyType::from_public_key_length(key.len()).expect("a key length");
+        if key_type != job.request.key_type {
+            return Err(format!(
+                "the phone shared an {} key, but an {} key was asked for",
+                key_type.name(),
+                job.request.key_type.name()
+            ));
+        }
+        fields.push(("keyType", json_string(key_type.name())));
         fields.push((
             "publicKey",
-            json_string(&format!("ed25519:{}", base58::encode(&key))),
+            json_string(&near_signer_qr::public_key_text(key).expect("a key length")),
         ));
-        fields.push(("implicitAccountId", json_string(&hex(&key))));
+        // The account the key controls: the hex implicit account of an ed25519 key, the
+        // universal account (NEP-655) of an ML-DSA-65 key.
+        let account = near_signer_qr::account_id(key).expect("a key length");
+        if key_type == KeyType::Ed25519 {
+            fields.push(("implicitAccountId", json_string(&account)));
+        }
+        fields.push(("accountId", json_string(&account)));
         print_json(&fields);
         return Ok(ExitCode::SUCCESS);
     }
-    let signature = response
-        .signature()
-        .ok_or("the response does not hold a 64-byte signature")?;
-    fields.push(("signature", json_string(&base64::encode(&signature))));
+    let (key_type, signature) = match response.result_kind() {
+        Some(ResultKind::Signature(key_type)) => {
+            (key_type, response.signature_bytes().expect("a signature"))
+        }
+        _ => return Err("the response does not hold a signature (64 or 3309 bytes)".into()),
+    };
+    if key_type != job.request.key_type {
+        return Err(format!(
+            "the phone signed with an {} key, but its {} key was asked for",
+            key_type.name(),
+            job.request.key_type.name()
+        ));
+    }
+    fields.push(("keyType", json_string(key_type.name())));
+    fields.push(("signature", json_string(&base64::encode(signature))));
     if job.request.kind == Kind::Transaction {
-        // borsh(SignedTransaction): the transaction, then the signature as key type 0 (ed25519).
+        // borsh(SignedTransaction): the transaction, then the signature behind its key type's
+        // tag (0 ed25519, 2 ML-DSA-65).
         let mut signed = job.request.payload.clone();
-        signed.push(0);
-        signed.extend_from_slice(&signature);
+        signed.push(key_type.tag());
+        signed.extend_from_slice(signature);
         fields.push(("signedTransaction", json_string(&base64::encode(&signed))));
     }
     let sent = job.request.message_for_transfer().len();
@@ -234,13 +324,24 @@ fn report(response: &Response, job: &Job, session_id: u32) -> Result<ExitCode, S
     if sent < job.request.message().len() {
         fields.push(("sentBytesCompressed", sent.to_string()));
     }
-    let verified = match (job.public_key, job.request.digest()) {
+    let public_key = job
+        .public_key
+        .clone()
+        .or_else(|| payload_public_key(job.request.kind, &job.request.payload, key_type));
+    let verified = match (public_key, job.request.digest()) {
         (Some(key), Some(digest)) => {
             fields.push((
                 "publicKey",
-                json_string(&format!("ed25519:{}", base58::encode(&key))),
+                json_string(&near_signer_qr::public_key_text(&key).expect("a key length")),
             ));
-            if !near_signer_qr::verify(&key, &digest, &signature) {
+            if KeyType::from_public_key_length(key.len()) != Some(key_type) {
+                return Err(format!(
+                    "the signature is {} but the key is {}",
+                    key_type.name(),
+                    near_signer_qr::public_key_text(&key).expect("a key length")
+                ));
+            }
+            if !near_signer_qr::verify_signature(&key, &digest, signature) {
                 return Err("the signature does not verify against the key".to_string());
             }
             true
@@ -250,10 +351,6 @@ fn report(response: &Response, job: &Job, session_id: u32) -> Result<ExitCode, S
     fields.push(("verified", verified.to_string()));
     print_json(&fields);
     Ok(ExitCode::SUCCESS)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// mulberry32, seeded like the JavaScript CLI, so `--seed` gives comparable losses.
@@ -298,23 +395,27 @@ fn frames_out(sender: &Sender, count: u32, options: &Options) -> Result<(), Stri
     Ok(())
 }
 
-/// Reads frame texts from standard input and prints the request they carry.
+/// Reads frame texts from standard input and prints what they carry: a request (`NS1:` frames)
+/// or a phone's multi-code answer (`NSR1:` frames), whichever completes first.
 fn receive() -> Result<ExitCode, String> {
-    let mut receiver = Receiver::new();
+    let mut requests = Receiver::new();
+    let mut answers = Receiver::with_prefix(RESPONSE_FRAME_PREFIX);
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         let line = line.map_err(|error| error.to_string())?;
-        match receiver.receive(line.trim()) {
+        let text = line.trim();
+        match requests.receive(text) {
             Outcome::Complete(message) => {
                 let request =
                     Request::parse(&message).ok_or("the message is not a NEAR Signer request")?;
                 print_json(&[
                     ("kind", json_string(request.kind.name())),
                     ("path", json_string(&request.path_string())),
+                    ("keyType", json_string(request.key_type.name())),
                     ("payload", json_string(&base64::encode(&request.payload))),
                     (
                         "sessionId",
-                        json_string(&format!("{:08x}", receiver.session_id().unwrap_or(0))),
+                        json_string(&format!("{:08x}", requests.session_id().unwrap_or(0))),
                     ),
                 ]);
                 return Ok(ExitCode::SUCCESS);
@@ -322,8 +423,36 @@ fn receive() -> Result<ExitCode, String> {
             Outcome::Invalid(reason) => eprintln!("{reason}"),
             _ => {}
         }
+        // Each receiver ignores the other's frames, so every line goes to both.
+        match answers.receive(text) {
+            Outcome::Complete(message) => {
+                let response = Response::from_bytes(&message)
+                    .ok_or("the message is not a NEAR Signer response")?;
+                let kind = match response.result_kind() {
+                    Some(ResultKind::PublicKey(key_type)) => format!("{} key", key_type.name()),
+                    Some(ResultKind::Signature(key_type)) => {
+                        format!("{} signature", key_type.name())
+                    }
+                    None => "none".to_string(),
+                };
+                print_json(&[
+                    ("kind", json_string("response")),
+                    (
+                        "sessionId",
+                        json_string(&format!("{:08x}", response.session_id)),
+                    ),
+                    ("status", json_string(&format!("{:04X}", response.status))),
+                    ("statusMessage", json_string(response.status_message())),
+                    ("result", json_string(&kind)),
+                    ("response", json_string(&response.text())),
+                ]);
+                return Ok(ExitCode::SUCCESS);
+            }
+            Outcome::Invalid(reason) => eprintln!("{reason}"),
+            _ => {}
+        }
     }
-    Err("the input ended before the request was complete".to_string())
+    Err("the input ended before the request or answer was complete".to_string())
 }
 
 fn run() -> Result<ExitCode, String> {
@@ -408,5 +537,97 @@ fn main() -> ExitCode {
             eprintln!("{message}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TRANSFER: &str = "DQAAAGFsaWNlLnRlc3RuZXQAxXHjPi42wsco1hfqd6iOIyDIaX6si0Y638ASi5aCXL8HAAAAAAAAAAsAAABib2IudGVzdG5ldDlKvrNecHYJ3o9ztj1DvRo3b/5nk1yqaJN90pvATmc8AQAAAAMAAIBxZDO2KaM9AQAAAAAA";
+
+    fn options(args: &[&str]) -> Options {
+        Options::parse(args.iter().map(|arg| arg.to_string())).unwrap()
+    }
+
+    fn key_type_of(args: &[&str]) -> Result<KeyType, String> {
+        let options = options(args);
+        build_job(options.command.as_deref().unwrap(), &options).map(|job| job.request.key_type)
+    }
+
+    /// The ML-DSA-65 transaction of tests/ml-dsa-65-vector.json, in base64.
+    fn ml_dsa_transaction() -> String {
+        let text = include_str!("../tests/ml-dsa-65-vector.json");
+        let start = text.find("\"transaction\": \"").unwrap() + "\"transaction\": \"".len();
+        text[start..start + text[start..].find('"').unwrap()].to_string()
+    }
+
+    #[test]
+    fn key_type_comes_from_the_option_the_payload_or_the_public_key() {
+        let pq_tx = ml_dsa_transaction();
+        assert_eq!(key_type_of(&["pubkey"]), Ok(KeyType::Ed25519));
+        assert_eq!(
+            key_type_of(&["pubkey", "--key-type", "ml-dsa-65"]),
+            Ok(KeyType::MlDsa65)
+        );
+        assert_eq!(
+            key_type_of(&["sign-tx", "--tx", TRANSFER]),
+            Ok(KeyType::Ed25519)
+        );
+        assert_eq!(
+            key_type_of(&["sign-tx", "--tx", &pq_tx]),
+            Ok(KeyType::MlDsa65)
+        );
+        assert_eq!(
+            key_type_of(&["sign-tx", "--tx", &pq_tx, "--key-type", "ed25519"]),
+            Ok(KeyType::Ed25519),
+            "--key-type wins"
+        );
+        let pq_key = vector_key();
+        assert_eq!(
+            key_type_of(&["sign-message", "--payload", "AQID", "--public-key", &pq_key]),
+            Ok(KeyType::MlDsa65)
+        );
+        assert_eq!(
+            key_type_of(&["sign-message", "--payload", "AQID"]),
+            Ok(KeyType::Ed25519)
+        );
+        assert!(key_type_of(&["pubkey", "--key-type", "secp256k1"])
+            .unwrap_err()
+            .contains("ed25519 or ml-dsa-65"));
+        // The message carries the bit: 0x42 for the ML-DSA-65 transfer.
+        let options = options(&["sign-tx", "--tx", &pq_tx]);
+        let job = build_job("sign-tx", &options).unwrap();
+        assert_eq!(job.request.message()[0], 0x42);
+    }
+
+    fn vector_key() -> String {
+        let text = include_str!("../tests/ml-dsa-65-vector.json");
+        let start = text.find("\"publicKey\": \"").unwrap() + "\"publicKey\": \"".len();
+        text[start..start + text[start..].find('"').unwrap()].to_string()
+    }
+
+    #[test]
+    fn delegate_actions_name_their_key_type_from_the_end() {
+        let head: Vec<u8> = (0..3000u32).map(|i| (i % 251 + 3) as u8).collect();
+        let ed25519_key = [7u8; 32];
+        let pq_key: Vec<u8> = (0..1952u32).map(|i| (i % 253 + 1) as u8).collect();
+        let classic = [&head[..], &[0], &ed25519_key].concat();
+        let quantum = [&head[..], &[2], &pq_key].concat();
+        assert_eq!(delegate_key_type(&classic), Ok(Some(KeyType::Ed25519)));
+        assert_eq!(delegate_key_type(&quantum), Ok(Some(KeyType::MlDsa65)));
+        assert_eq!(delegate_key_type(&[9; 40]), Ok(None));
+        // An ML-DSA-65 key with a zero 33 bytes from its end also reads as an ed25519 key.
+        let mut zero = pq_key.clone();
+        zero[1952 - 33] = 0;
+        let ambiguous = [&head[..], &[2], &zero].concat();
+        assert!(delegate_key_type(&ambiguous)
+            .unwrap_err()
+            .contains("--key-type"));
+        assert_eq!(
+            payload_key_type(Kind::Nep366, &quantum),
+            Ok(Some(KeyType::MlDsa65))
+        );
+        assert_eq!(payload_key_type(Kind::Nep413, &quantum), Ok(None));
     }
 }

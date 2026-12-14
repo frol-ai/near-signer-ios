@@ -2,6 +2,9 @@ import Foundation
 
 /// Access to the device key. The iOS implementation keeps the secret wrapped by the Secure
 /// Enclave and asks for Face ID / passcode before every signature.
+///
+/// Keys are ed25519 or ML-DSA-65; raw bytes tell them apart by length (32 or 1952 for a public
+/// key, 64 or 3309 for a signature), as the camera transfer's answers do.
 public protocol KeyVault: Sendable {
     var hasKey: Bool { get async }
     /// Public key for `path` if it can be returned without unlocking the secret.
@@ -11,24 +14,40 @@ public protocol KeyVault: Sendable {
     func cachedPublicKey(for path: BIP32Path, expecting expectedPublicKey: Data?) async -> Data?
     /// Unlocks the secret (may prompt for biometrics), derives the key and caches its public key.
     func derivePublicKey(for path: BIP32Path, reason: String) async throws -> Data
-    /// Unlocks the secret, checks `expectedPublicKey` (if given) and signs `digest` with ed25519.
+    /// Unlocks the secret, checks `expectedPublicKey` (if given) and signs `digest`.
     func sign(digest: Data, path: BIP32Path, expectedPublicKey: Data?, reason: String) async throws -> SignResult
+    /// Whether the wallet that would answer has a key in `path`'s tree at all (a single imported
+    /// or Secure Enclave key has one tree only), known without unlocking.
+    func hasTree(for path: BIP32Path, expecting expectedPublicKey: Data?) async -> Bool
 }
 
 extension KeyVault {
     public func cachedPublicKey(for path: BIP32Path, expecting expectedPublicKey: Data?) async -> Data? {
         await cachedPublicKey(for: path)
     }
+
+    public func hasTree(for path: BIP32Path, expecting expectedPublicKey: Data?) async -> Bool { true }
 }
 
 public struct SignResult: Sendable {
     public var signature: Data
     public var publicKey: Data
+    public var keyType: KeyType
 
-    public init(signature: Data, publicKey: Data) {
+    public init(signature: Data, publicKey: Data, keyType: KeyType = .ed25519) {
         self.signature = signature
         self.publicKey = publicKey
+        self.keyType = keyType
     }
+}
+
+/// `ed25519:…` or `ml-dsa-65:…` for raw key bytes (hex for anything else, which never happens).
+func keyText(_ raw: Data) -> String {
+    PublicKey(raw: raw)?.description ?? raw.hexString
+}
+
+func signatureText(_ raw: Data) -> String {
+    Signature(raw: raw)?.description ?? raw.hexString
 }
 
 public enum SignerError: Error, Equatable, CustomStringConvertible {
@@ -54,6 +73,10 @@ public final class InMemoryKeyVault: KeyVault, @unchecked Sendable {
 
     public var hasKey: Bool { lock.withLock { material != nil } }
 
+    public func hasTree(for path: BIP32Path, expecting expectedPublicKey: Data?) async -> Bool {
+        lock.withLock { material?.singleKeyType.map { $0 == path.keyType } ?? true }
+    }
+
     public func cachedPublicKey(for path: BIP32Path) async -> Data? {
         lock.withLock { cache[path] }
     }
@@ -61,7 +84,7 @@ public final class InMemoryKeyVault: KeyVault, @unchecked Sendable {
     public func derivePublicKey(for path: BIP32Path, reason: String) async throws -> Data {
         try lock.withLock {
             guard let material else { throw KeyError.noKey }
-            let publicKey = try material.privateKey(for: path).publicKey.rawRepresentation
+            let publicKey = try material.publicKey(for: path)
             cache[path] = publicKey
             return publicKey
         }
@@ -70,16 +93,13 @@ public final class InMemoryKeyVault: KeyVault, @unchecked Sendable {
     public func sign(digest: Data, path: BIP32Path, expectedPublicKey: Data?, reason: String) async throws -> SignResult {
         try lock.withLock {
             guard let material else { throw KeyError.noKey }
-            let key = try material.privateKey(for: path)
-            let publicKey = key.publicKey.rawRepresentation
+            let publicKey = try material.publicKey(for: path)
             if let expectedPublicKey, expectedPublicKey != publicKey {
-                throw SignerError.publicKeyMismatch(
-                    expected: PublicKey.ed25519(expectedPublicKey).description,
-                    actual: PublicKey.ed25519(publicKey).description)
+                throw SignerError.publicKeyMismatch(expected: keyText(expectedPublicKey), actual: keyText(publicKey))
             }
             // Cached only after the check: a failed request must not count as sharing the key.
             cache[path] = publicKey
-            return SignResult(signature: try key.signature(for: digest), publicKey: publicKey)
+            return try material.sign(digest, path: path)
         }
     }
 }
@@ -100,7 +120,7 @@ public struct ApprovalRequest: Identifiable, Sendable {
     public var display: RequestDisplay
     /// The NEAR account the request acts for (transaction signer or meta-transaction sender).
     public var signerId: String?
-    /// The ed25519 key the payload says must sign it, if it names one.
+    /// The raw key (ed25519 or ML-DSA-65) the payload says must sign it, if it names one.
     public var publicKey: Data?
     public var receivedAt: Date
     /// Approving unlocks the key, with Face ID or the passcode. Sharing an account the phone
@@ -216,6 +236,12 @@ public actor SignerService {
 
     public func publicKey(path: BIP32Path, display: Bool, transport: String) async -> Result<Data, StatusWord> {
         guard await vault.hasKey else { return .failure(.locked) }
+        guard await vault.hasTree(for: path, expecting: nil) else {
+            await record(HistoryRecord(kind: .publicKey, outcome: .failed, transport: transport, path: path.description,
+                                       title: "Share public key", failureReason: SignerService.missingTree(path),
+                                       symbol: .publicKey), automatic: true)
+            return .failure(.badPath)
+        }
         let cached = await vault.cachedPublicKey(for: path)
         if let cached, autoShareKnownPublicKeys { return .success(cached) }
 
@@ -225,16 +251,14 @@ public actor SignerService {
 
         let request = ApprovalRequest(
             kind: .publicKey, path: path, transport: transport,
-            display: RequestRenderer.render(publicKeyRequest: path,
-                                            publicKey: cached.map { PublicKey.ed25519($0).description }),
+            display: RequestRenderer.render(publicKeyRequest: path, publicKey: cached.map(keyText)),
             needsUnlock: cached == nil)
         onEvent?(.requestStarted(request))
         let approved = await presenter.requestApproval(request)
         guard approved, !Task.isCancelled else {
             await record(HistoryRecord(kind: .publicKey, outcome: .rejected, transport: transport,
                                        path: path.description, title: request.display.title,
-                                       publicKey: cached.map { PublicKey.ed25519($0).description },
-                                       symbol: .publicKey))
+                                       publicKey: cached.map(keyText), symbol: .publicKey))
             return .failure(.userRejected)
         }
         do {
@@ -243,13 +267,18 @@ public actor SignerService {
             let key = try await vault.derivePublicKey(for: path, reason: "Export the public key for \(path)")
             await record(HistoryRecord(kind: .publicKey, outcome: .approved, transport: transport,
                                        path: path.description, title: request.display.title,
-                                       publicKey: PublicKey.ed25519(key).description, symbol: .publicKey))
+                                       publicKey: keyText(key), symbol: .publicKey))
             return .success(key)
         } catch KeyError.authenticationCancelled {
             await record(HistoryRecord(kind: .publicKey, outcome: .rejected, transport: transport,
                                        path: path.description, title: request.display.title,
                                        failureReason: KeyError.authenticationCancelled.description, symbol: .publicKey))
             return .failure(.userRejected)
+        } catch let error as KeyError where SignerService.isWrongKeyType(error) {
+            await record(HistoryRecord(kind: .publicKey, outcome: .failed, transport: transport,
+                                       path: path.description, title: request.display.title,
+                                       failureReason: error.description, symbol: .publicKey))
+            return .failure(.badPath)
         } catch {
             await record(HistoryRecord(kind: .publicKey, outcome: .failed, transport: transport,
                                        path: path.description, title: request.display.title,
@@ -281,7 +310,15 @@ public actor SignerService {
             return .failure(.parseFailed)
         }
 
-        // 2. Refuse early if the request names a key that is not ours.
+        // 2. Refuse early if the wallet has no key of this type, or the request names a key that
+        // is not ours.
+        guard await vault.hasTree(for: path, expecting: prepared.expectedPublicKey) else {
+            await record(prepared.historyRecord(outcome: .failed, transport: transport, path: path,
+                                                payload: payload, keepPayload: false, publicKey: nil, signature: nil,
+                                                failureReason: SignerService.missingTree(path)),
+                         automatic: true)
+            return .failure(.badPath)
+        }
         let cached = await vault.cachedPublicKey(for: path, expecting: prepared.expectedPublicKey)
         let mismatchKey = prepared.expectedPublicKey.map { "\(path)|\($0.hexString)" }
         if let mismatchKey, knownMismatches.contains(mismatchKey) {
@@ -295,8 +332,7 @@ public actor SignerService {
             await record(prepared.historyRecord(outcome: .failed, transport: transport, path: path,
                                                 payload: payload, keepPayload: false, publicKey: nil, signature: nil,
                                                 failureReason: SignerError.publicKeyMismatch(
-                                                    expected: PublicKey.ed25519(expected).description,
-                                                    actual: PublicKey.ed25519(cached).description).description),
+                                                    expected: keyText(expected), actual: keyText(cached)).description),
                          automatic: true)
             return .failure(.publicKeyMismatch)
         }
@@ -331,6 +367,11 @@ public actor SignerService {
                                                 payload: payload, publicKey: cached, signature: nil,
                                                 failureReason: KeyError.authenticationCancelled.description))
             return .failure(.userRejected)
+        } catch let error as KeyError where SignerService.isWrongKeyType(error) {
+            await record(prepared.historyRecord(outcome: .failed, transport: transport, path: path,
+                                                payload: payload, publicKey: nil, signature: nil,
+                                                failureReason: error.description))
+            return .failure(.badPath)
         } catch let error as SignerError {
             if let mismatchKey { knownMismatches.insert(mismatchKey) }
             await record(prepared.historyRecord(outcome: .failed, transport: transport, path: path,
@@ -343,6 +384,18 @@ public actor SignerService {
                                                 failureReason: SignerService.readable(error)))
             return .failure(.locked)
         }
+    }
+
+    /// Why a request for a tree the wallet doesn't have is refused (`B00B`).
+    static func missingTree(_ path: BIP32Path) -> String {
+        path.keyType == .mlDsa65
+            ? "The computer asked for a quantum-safe (ML-DSA-65) key; this wallet holds one classic key only."
+            : "The computer asked for a classic (ed25519) key; this wallet holds one quantum-safe key only."
+    }
+
+    static func isWrongKeyType(_ error: KeyError) -> Bool {
+        if case .wrongKeyType = error { return true }
+        return false
     }
 
     /// The message a person can read (`UserFacingError`, such as the vault's), not the case name.
@@ -451,7 +504,8 @@ public struct PreparedRequest: Sendable {
         return result
     }
 
-    /// The ed25519 key the payload says must sign it.
+    /// The raw key the payload says must sign it: ed25519 or ML-DSA-65, the types a wallet here
+    /// can hold. Any other type can never match this signer (an empty value, so the check fails).
     var expectedPublicKey: Data? {
         let key: PublicKey
         switch content {
@@ -459,9 +513,10 @@ public struct PreparedRequest: Sendable {
         case let .delegateAction(action): key = action.publicKey
         case .message: return nil
         }
-        if case let .ed25519(bytes) = key { return bytes }
-        // A non-ed25519 key can never match this signer.
-        return Data()
+        switch key {
+        case let .ed25519(bytes), let .mlDsa65(bytes): return bytes
+        case .secp256k1: return Data()
+        }
     }
 
     /// - Parameter keepPayload: false for requests refused without being shown.
@@ -490,8 +545,8 @@ public struct PreparedRequest: Sendable {
             title: display.title, signerId: signerId.map { NearFormat.visible($0) },
             receiverId: receiverId.map { NearFormat.visible($0) }, network: network,
             hash: Base58.encode(digest),
-            publicKey: publicKey.map { PublicKey.ed25519($0).description },
-            signature: signature.map { Signature.ed25519($0).description },
+            publicKey: publicKey.map(keyText),
+            signature: signature.map(signatureText),
             payload: keepPayload ? payload : Data(), failureReason: failureReason, symbol: display.symbol,
             payloadSize: payload.count)
     }

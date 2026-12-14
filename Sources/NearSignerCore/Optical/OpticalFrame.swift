@@ -16,9 +16,14 @@ public enum OpticalError: Error, Equatable, CustomStringConvertible {
     }
 }
 
-/// One QR code of a request: `NS1:` and the base45 of a 19-byte header and a fragment.
+/// One QR code of a request: `NS1:` and the base45 of a 19-byte header and a fragment. An answer
+/// too long for one code (any ML-DSA-65 key or signature) travels the other way in the same
+/// frames under the prefix `NSR1:`, so a reader knows which direction a code belongs to.
 public struct OpticalFrame: Equatable, Sendable {
+    /// A request's frames, computer to phone.
     public static let prefix = "NS1:"
+    /// An answer's frames, phone to computer.
+    public static let answerPrefix = "NSR1:"
     public static let maxFragmentSize = 1200
     public static let maxFragmentCount = 65535
     /// The Bluetooth payload limit plus the instruction and path in front of it.
@@ -32,21 +37,27 @@ public struct OpticalFrame: Equatable, Sendable {
     public var crc: UInt32
     public var sequence: UInt32
     public var data: Data
+    /// `prefix` or `answerPrefix`: the direction the frame belongs to.
+    public var prefix: String
 
-    public init(sessionId: UInt32, length: Int, fragmentSize: Int, crc: UInt32, sequence: UInt32, data: Data) {
+    public init(sessionId: UInt32, length: Int, fragmentSize: Int, crc: UInt32, sequence: UInt32, data: Data,
+                prefix: String = OpticalFrame.prefix) {
         self.sessionId = sessionId
         self.length = length
         self.fragmentSize = fragmentSize
         self.crc = crc
         self.sequence = sequence
         self.data = data
+        self.prefix = prefix
     }
 
-    /// Nil unless `text` is a well-formed frame within the limits. Other QR codes in view give nil.
+    /// Nil unless `text` is a well-formed frame of either direction within the limits. Other QR
+    /// codes in view give nil.
     public init?(text: String) {
-        guard text.hasPrefix(OpticalFrame.prefix),
-              let bytes = Base45.decode(String(text.dropFirst(OpticalFrame.prefix.count))),
+        guard let prefix = [OpticalFrame.prefix, OpticalFrame.answerPrefix].first(where: { text.hasPrefix($0) }),
+              let bytes = Base45.decode(String(text.dropFirst(prefix.count))),
               bytes.count >= OpticalFrame.headerLength, bytes[bytes.startIndex] == OpticalFrame.type else { return nil }
+        self.prefix = prefix
         let header = [UInt8](bytes.prefix(OpticalFrame.headerLength))
         func u32(_ offset: Int) -> UInt32 { header[offset..<(offset + 4)].reduce(0) { $0 << 8 | UInt32($1) } }
         sessionId = u32(1)
@@ -71,24 +82,26 @@ public struct OpticalFrame: Equatable, Sendable {
         bytes.append(bigEndian: crc)
         bytes.append(bigEndian: sequence)
         bytes.append(data)
-        return OpticalFrame.prefix + Base45.encode(bytes)
+        return prefix + Base45.encode(bytes)
     }
 
     /// K: how many fragments the message takes.
     public var fragmentCount: Int { (length + fragmentSize - 1) / fragmentSize }
 }
 
-/// The computer's side: splits a message into fragments and produces frame after frame, for as
-/// long as the phone needs. The simulator and the tests use it; `host/optical/` is the same in
-/// JavaScript.
+/// The sending side: splits a message into fragments and produces frame after frame, for as long
+/// as the other side needs. The computer sends requests this way (the simulator and the tests use
+/// it; `host/optical/` is the same in JavaScript); the phone sends a long answer the same way
+/// with `prefix: OpticalFrame.answerPrefix`.
 public struct OpticalSender: Sendable {
     public let sessionId: UInt32
     public let fragmentSize: Int
     public let length: Int
     public let crc: UInt32
+    public let prefix: String
     private let fragments: [Data]
 
-    public init(message: Data, sessionId: UInt32, fragmentSize: Int) throws {
+    public init(message: Data, sessionId: UInt32, fragmentSize: Int, prefix: String = OpticalFrame.prefix) throws {
         guard !message.isEmpty else { throw OpticalError.emptyMessage }
         guard message.count <= OpticalFrame.maxMessageLength else { throw OpticalError.messageTooLong(message.count) }
         guard fragmentSize >= 1, fragmentSize <= OpticalFrame.maxFragmentSize else { throw OpticalError.badFragmentSize(fragmentSize) }
@@ -96,6 +109,7 @@ public struct OpticalSender: Sendable {
         guard count <= OpticalFrame.maxFragmentCount else { throw OpticalError.tooManyFragments(count) }
         self.sessionId = sessionId
         self.fragmentSize = fragmentSize
+        self.prefix = prefix
         length = message.count
         crc = CRC32.checksum(message)
         var padded = message
@@ -114,7 +128,7 @@ public struct OpticalSender: Sendable {
             data.xor(fragments[index])
         }
         return OpticalFrame(sessionId: sessionId, length: length, fragmentSize: fragmentSize, crc: crc,
-                            sequence: sequence, data: data)
+                            sequence: sequence, data: data, prefix: prefix)
     }
 }
 

@@ -16,6 +16,17 @@ Typical flow with near-cli-rs (any version, no Ledger feature needed):
   near-signer-host sign-tx <base64 from "Unsigned transaction (serialized as base64)">
   near transaction send-signed-transaction '<signed base64>' network-config testnet send
 
+A recovery phrase holds two keys at every path (m/44'/397'/0'/0'/N', the Ledger default being
+N = 1): an ed25519 key, and a quantum-safe ML-DSA-65 key from the phrase's NEP-649 tree.
+`--quantum` asks for the ML-DSA-65 one (P1 bit 0x40 on every APDU of the request); `--path` picks
+the path in either tree. `sign-tx` and `sign-delegate` also use the ML-DSA-65 tree by themselves
+when the transaction or delegate action names an ML-DSA-65 key (a delegate action whose ML-DSA-65
+key reads as an ed25519 key too, 1 in 256, needs `--quantum`). The length of the device's answer
+says the key type. An ed25519 signature is verified here before it is printed. An ML-DSA-65
+signature is not (the standard library has no ML-DSA): the result says `verified: false` and the
+network verifies it. The account of an ed25519 key is its hex implicit account; that of an
+ML-DSA-65 key is its universal account (`0u…`, NEP-655), and `pubkey` prints both.
+
 Only the Python standard library is required.
 """
 
@@ -41,6 +52,10 @@ INS_SIGN_NEP366 = 0x08
 INS_GET_CAPABILITIES = 0x20  # NEAR Signer only; a Ledger answers 0x6D00
 P1_MORE = 0x00
 P1_LAST = 0x80
+# Set in P1 of get public key (80 04), wallet id (80 05) and every chunk of a signing request for
+# the key in the phrase's ML-DSA-65 tree (NEP-649, the same paths as ed25519). Without it, the
+# ed25519 key, as a Ledger answers.
+P1_ML_DSA_65 = 0x40
 NETWORK_ID = ord("W")
 CHUNK_SIZE = 250
 # Long messages (fast mode) go without a response per BLE packet, except every BLE_ACK_EVERY-th
@@ -67,18 +82,34 @@ LEDGER_WRITE = "13d63400-2c97-0004-0002-4c6564676572"
 
 STATUS_WORDS = {
     0x6985: "rejected on the device",
+    0x6700: "wrong length",
     0x6A80: "invalid data",
+    0x6A81: "function not supported",
     0x6A86: "wrong P1/P2",
+    0x6986: "command not allowed",
     0x6D00: "instruction not supported",
     0x6E00: "class not supported",
     0x5515: "signer locked or no key configured",
     0xB005: "the device could not decode the payload and refused to sign it",
-    0xB00B: "unsupported derivation path (5 hardened levels required)",
+    0xB00B: "unsupported derivation path, or no key of the requested type (a wallet holding a single key "
+    "answers only for its own type)",
     0xB00D: "the transaction's public key does not match the device key at this path",
     0x6601: "the device is busy with another request",
 }
 
 BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+# Crockford base32 as NEP-655 spells universal account ids: lowercase, no checksum.
+CROCKFORD_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
+
+ML_DSA_65_PUBLIC_KEY_LENGTH = 1952
+ML_DSA_65_SIGNATURE_LENGTH = 3309
+# NEAR key types by their borsh tag: the name in the text form, and the raw key's length.
+KEY_TYPES = {0: ("ed25519", 32), 1: ("secp256k1", 64), 2: ("ml-dsa-65", ML_DSA_65_PUBLIC_KEY_LENGTH)}
+# The signature types the device returns, by the tag their key has: the name, and the length.
+SIGNATURE_TYPES = {0: ("ed25519", 64), 2: ("ml-dsa-65", ML_DSA_65_SIGNATURE_LENGTH)}
+# What the chain hashes an ML-DSA-65 key with to get the handle it stores (NEP-645).
+ML_DSA_65_HANDLE_DOMAIN = b"near:ml-dsa-65-pubkey-hash:v1"
+ML_DSA_65_NOTE = "an ML-DSA-65 signature is not verified here; the network verifies it"
 
 # ---------------------------------------------------------------------------
 # Minimal RFC 8032 ed25519 verification (public data only, so constant time is not needed).
@@ -149,21 +180,141 @@ def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
     return _equal(_mul(s, G), _add(R, _mul(h, A)))
 
 
-def transaction_public_key(unsigned: bytes) -> bytes | None:
-    """The ed25519 key a borsh Transaction (V0 or V1) names, or None for another key type."""
+def public_key_tag(public_key: bytes) -> int:
+    """The borsh key type of a raw key the device returns, by its length: 0 (ed25519) for 32 bytes,
+    2 (ML-DSA-65) for 1952."""
+    for tag, (_, length) in KEY_TYPES.items():
+        if tag != 1 and len(public_key) == length:
+            return tag
+    raise ValueError(f"a public key of {len(public_key)} bytes is neither ed25519 (32) nor ML-DSA-65 (1952)")
+
+
+def key_string(public_key: bytes) -> str:
+    """NEAR's text form of a raw key, by its length: `ed25519:` for 32 bytes, `ml-dsa-65:` for 1952."""
+    return f"{KEY_TYPES[public_key_tag(public_key)][0]}:{b58encode(public_key)}"
+
+
+def signature_tag(signature: bytes) -> int:
+    """The borsh key type of a raw signature, by its length: 0 (ed25519) for 64 bytes, 2 (ML-DSA-65) for 3309."""
+    for tag, (_, length) in SIGNATURE_TYPES.items():
+        if len(signature) == length:
+            return tag
+    raise ValueError(f"a signature of {len(signature)} bytes is neither ed25519 (64) nor ML-DSA-65 (3309)")
+
+
+def signature_string(signature: bytes) -> str:
+    """NEAR's text form of a raw signature: `ed25519:` or `ml-dsa-65:` and its base58, by its length."""
+    return f"{SIGNATURE_TYPES[signature_tag(signature)][0]}:{b58encode(signature)}"
+
+
+def check_signature(tag: int, public_key: bytes, digest: bytes, signature: bytes, what: str) -> str | None:
+    """Checks the device's signature against the key `what` (a transaction, a delegate action, the
+    device) names. Returns None when it verifies (ed25519), or the note that says it cannot be
+    verified here (ML-DSA-65: the standard library has no ML-DSA, the network verifies it). Raises
+    ValueError for a signature of another type than the key, or one that does not verify."""
+    if signature_tag(signature) != tag:
+        raise ValueError(
+            f"the device returned an {SIGNATURE_TYPES[signature_tag(signature)][0]} signature, but {what} "
+            f"names an {KEY_TYPES[tag][0]} key"
+        )
+    if tag == 0:
+        if not ed25519_verify(public_key, digest, signature):
+            raise ValueError(f"the signature does not verify against {what}'s public key")
+        return None
+    return ML_DSA_65_NOTE
+
+
+# ---------------------------------------------------------------------------
+# Account ids: the hex implicit account of an ed25519 key, the universal account (NEP-655) of an
+# ML-DSA-65 key. The chain stores an ML-DSA-65 key as its handle (NEP-645), and a key-only state
+# init naming that handle derives the account id.
+# ---------------------------------------------------------------------------
+
+
+def sha3_256(data: bytes) -> bytes:
+    """SHA3-256 (FIPS 202), which NEAR hashes ML-DSA-65 keys and state inits with. Not Keccak-256."""
+    return hashlib.sha3_256(data).digest()
+
+
+def ml_dsa_65_handle(public_key: bytes) -> bytes:
+    """The 32-byte handle the chain stores for an ML-DSA-65 key (`ml-dsa-65-hash:` in access key
+    lists, tag 3 in a state init): SHA3-256 of the domain `near:ml-dsa-65-pubkey-hash:v1` and the key."""
+    if len(public_key) != ML_DSA_65_PUBLIC_KEY_LENGTH:
+        raise ValueError(f"an ML-DSA-65 public key has {ML_DSA_65_PUBLIC_KEY_LENGTH} bytes, not {len(public_key)}")
+    return sha3_256(ML_DSA_65_HANDLE_DOMAIN + public_key)
+
+
+def key_only_state_init(handle: bytes) -> bytes:
+    """The borsh `UniversalStateInit::V1` with no code, no data and one access key, an ML-DSA-65
+    handle: 43 bytes, `00 00 00000000 01000000 03` and the handle. What an ML-DSA-65 key's account
+    is derived from, and what its bootstrap transaction carries."""
+    if len(handle) != 32:
+        raise ValueError(f"a key handle has 32 bytes, not {len(handle)}")
+    return b"\x00\x00" + struct.pack("<I", 0) + struct.pack("<I", 1) + b"\x03" + handle
+
+
+def crockford_base32(data: bytes) -> str:
+    """Crockford base32 of `data`, MSB first in 5-bit groups, the last group padded with zero bits."""
+    bits = len(data) * 8
+    symbols = (bits + 4) // 5
+    value = int.from_bytes(data, "big") << (symbols * 5 - bits)
+    return "".join(CROCKFORD_ALPHABET[(value >> (5 * (symbols - 1 - i))) & 31] for i in range(symbols))
+
+
+def universal_account_id(state_init: bytes) -> str:
+    """The universal account id of a state init: `0u` and the Crockford base32 of its SHA3-256 (54 characters)."""
+    return "0u" + crockford_base32(sha3_256(state_init))
+
+
+def is_universal_account_id(text: str) -> bool:
+    """Whether `text` has the shape of a universal account id: `0u`, then 52 Crockford symbols of
+    which the last holds a single bit (`0` or `g`). Not whether the account exists."""
+    body = text[2:]
+    return text.startswith("0u") and len(body) == 52 and all(c in CROCKFORD_ALPHABET for c in body) and body[-1] in "0g"
+
+
+def account_id(public_key: bytes) -> str:
+    """The account a raw key stands for on its own: the hex implicit account of an ed25519 key, the
+    universal account (key-only state init) of an ML-DSA-65 key."""
+    if public_key_tag(public_key) == 2:
+        return universal_account_id(key_only_state_init(ml_dsa_65_handle(public_key)))
+    return public_key.hex()
+
+
+def transaction_public_key(unsigned: bytes) -> tuple[int, bytes] | None:
+    """The key a borsh Transaction (V0 or V1) names, as (borsh tag, raw key): 0 = ed25519 (32 bytes),
+    1 = secp256k1 (64), 2 = ML-DSA-65 (1952). None when the bytes don't read as a transaction."""
     offset = 1 if len(unsigned) > 1 and unsigned[0] == 1 and unsigned[1] != 0 else 0
-    (length,) = struct.unpack_from("<I", unsigned, offset)
-    offset += 4 + length
-    if unsigned[offset] != 0:
+    try:
+        (length,) = struct.unpack_from("<I", unsigned, offset)
+        offset += 4 + length
+        tag = unsigned[offset]
+    except (struct.error, IndexError):
         return None
-    return unsigned[offset + 1 : offset + 33]
+    if tag not in KEY_TYPES:
+        return None
+    key = unsigned[offset + 1 : offset + 1 + KEY_TYPES[tag][1]]
+    return (tag, key) if len(key) == KEY_TYPES[tag][1] else None
 
 
-def delegate_public_key(delegate: bytes) -> bytes | None:
-    """The ed25519 key a borsh DelegateAction names (its last field), or None for another key type."""
-    if len(delegate) < 33 or delegate[-33] != 0:
-        return None
-    return delegate[-32:]
+def delegate_public_key(delegate: bytes, tag: int | None = None) -> tuple[int, bytes] | None:
+    """The key a borsh DelegateAction names (its last field), as (borsh tag, raw key). The action is not
+    parsed further, so the key is found by its tag and length from the end: ed25519 first, then
+    ML-DSA-65, then secp256k1, or only the type `tag` when it is given. Without it, an ML-DSA-65 key
+    whose byte 33 from the end is zero (1 in 256) reads as an ed25519 key: the signature's type, which
+    the device decides from the whole action, settles it (see `sign-delegate`)."""
+    for candidate in (0, 2, 1) if tag is None else (tag,):
+        length = KEY_TYPES[candidate][1]
+        if len(delegate) > length and delegate[-length - 1] == candidate:
+            return candidate, delegate[-length:]
+    return None
+
+
+def unsupported_key_error(tag: int, what: str) -> str:
+    """Why this tool cannot sign for the key `what` (a transaction, a delegate action) names: the
+    device holds ed25519 and ML-DSA-65 keys, never a secp256k1 one."""
+    name = KEY_TYPES[tag][0] if tag in KEY_TYPES else f"type {tag}"
+    return f"the {what} names a {name} key, which the device cannot sign for"
 
 
 class DeviceError(Exception):
@@ -398,6 +549,9 @@ class BleTransport:
 
 
 class NearSigner:
+    """The NEAR Ledger app's commands. `quantum=True` asks for the key in the phrase's ML-DSA-65 tree
+    at the path (P1 bit 0x40); without it, the ed25519 key, as a Ledger answers."""
+
     def __init__(self, transport, fast: bool = True):
         self.transport = transport
         self.fast = fast
@@ -430,33 +584,46 @@ class NearSigner:
     def version(self) -> str:
         return ".".join(str(b) for b in self.send(apdu(INS_GET_VERSION, 0, 0)))
 
-    def public_key(self, path: str = DEFAULT_PATH, display: bool = False) -> bytes:
-        return self.send(apdu(INS_GET_PUBLIC_KEY, 0 if display else 1, NETWORK_ID, parse_path(path)))
+    def public_key(self, path: str = DEFAULT_PATH, display: bool = False, quantum: bool = False) -> bytes:
+        p1 = (0x00 if display else 0x01) | (P1_ML_DSA_65 if quantum else 0)
+        return self.send(apdu(INS_GET_PUBLIC_KEY, p1, NETWORK_ID, parse_path(path)))
 
-    def _sign(self, ins: int, payload: bytes, path: str) -> bytes:
+    def _sign(self, ins: int, payload: bytes, path: str, quantum: bool) -> bytes:
         data = parse_path(path) + payload
         size = self.chunk_size()
         chunks = [data[i : i + size] for i in range(0, len(data), size)]
+        tree = P1_ML_DSA_65 if quantum else 0
         result = b""
         for index, chunk in enumerate(chunks):
             last = index == len(chunks) - 1
-            result = self.send(apdu(ins, P1_LAST if last else P1_MORE, NETWORK_ID, chunk))
-        if len(result) != 64:
-            raise ValueError(f"unexpected signature length {len(result)}")
+            # Every chunk of the request names the same tree.
+            result = self.send(apdu(ins, (P1_LAST if last else P1_MORE) | tree, NETWORK_ID, chunk))
+        # 64 bytes (ed25519) or 3309 (ML-DSA-65): the length says which key the device signed with.
+        signature_tag(result)
         return result
 
-    def sign_transaction(self, unsigned: bytes, path: str = DEFAULT_PATH) -> bytes:
-        return self._sign(INS_SIGN_TRANSACTION, unsigned, path)
+    def sign_transaction(self, unsigned: bytes, path: str = DEFAULT_PATH, quantum: bool = False) -> bytes:
+        return self._sign(INS_SIGN_TRANSACTION, unsigned, path, quantum)
 
-    def sign_delegate_action(self, delegate: bytes, path: str = DEFAULT_PATH) -> bytes:
+    def sign_delegate_action(self, delegate: bytes, path: str = DEFAULT_PATH, quantum: bool = False) -> bytes:
         if delegate.startswith(NEP366_PREFIX):
             delegate = delegate[4:]
-        return self._sign(INS_SIGN_NEP366, delegate, path)
+        return self._sign(INS_SIGN_NEP366, delegate, path, quantum)
 
-    def sign_message(self, payload: bytes, path: str = DEFAULT_PATH) -> bytes:
+    def sign_message(self, payload: bytes, path: str = DEFAULT_PATH, quantum: bool = False) -> bytes:
         if payload.startswith(NEP413_PREFIX):
             payload = payload[4:]
-        return self._sign(INS_SIGN_NEP413, payload, path)
+        return self._sign(INS_SIGN_NEP413, payload, path, quantum)
+
+
+def check_key_type(public_key: bytes, quantum: bool) -> None:
+    """Raises ValueError when the device answered a key of the other type than the tree asked for:
+    an app that predates P1 bit 0x40 answers its ed25519 key to a quantum-safe request."""
+    asked = 2 if quantum else 0
+    tag = public_key_tag(public_key)
+    if tag != asked:
+        hint = " (the app on the phone may predate quantum-safe accounts; update it)" if quantum else ""
+        raise ValueError(f"the device returned an {KEY_TYPES[tag][0]} key for an {KEY_TYPES[asked][0]} request{hint}")
 
 
 def borsh_string(value: str) -> bytes:
@@ -517,6 +684,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ble-name", help="only connect to a device advertising this name")
     parser.add_argument("--ble-over-tcp", metavar="HOST:PORT", help=argparse.SUPPRESS)
     parser.add_argument("--path", default=DEFAULT_PATH, help=f"derivation path (default {DEFAULT_PATH})")
+    parser.add_argument(
+        "--quantum",
+        action="store_true",
+        help="use the quantum-safe (ML-DSA-65) key at the path, from the phrase's NEP-649 tree",
+    )
     parser.add_argument("--json", action="store_true", help="print machine-readable JSON")
     parser.add_argument(
         "--no-fast", action="store_true", help="use 250-byte chunks even if the device offers NEAR Signer fast mode"
@@ -538,6 +710,7 @@ def main(argv: list[str] | None = None) -> int:
     message.add_argument("--nonce", help="32-byte nonce, base64 (random if omitted)")
     message.add_argument("--callback-url")
     args = parser.parse_args(argv)
+    path = args.path
 
     transport = open_transport(args)
     signer = NearSigner(transport, fast=not args.no_fast)
@@ -548,32 +721,54 @@ def main(argv: list[str] | None = None) -> int:
             if capabilities and capabilities.extended_apdu:
                 print(f"NEAR Signer fast mode: chunks of up to {capabilities.max_chunk} bytes", file=sys.stderr)
         elif args.command == "pubkey":
-            key = signer.public_key(args.path, args.display)
-            print("ed25519:" + b58encode(key))
+            key = signer.public_key(path, args.display, args.quantum)
+            check_key_type(key, args.quantum)
+            # The account the key stands for on its own: the implicit account of an ed25519 key,
+            # the universal account of an ML-DSA-65 key.
+            account = account_id(key)
+            result = {"publicKey": key_string(key), "accountId": account}
+            result["universalAccountId" if is_universal_account_id(account) else "implicitAccountId"] = account
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(result["publicKey"])
+                print(account)
         elif args.command == "sign-tx":
             unsigned = base64.b64decode(extract_base64(read_input(args.transaction, args.file)))
-            signature = signer.sign_transaction(unsigned, args.path)
-            public_key = transaction_public_key(unsigned)
-            if public_key is None:
+            named = transaction_public_key(unsigned)
+            # A secp256k1 key never reaches the device: it could only refuse. Bytes that don't
+            # read as a transaction do go, and come back as B005.
+            if named is not None and named[0] not in SIGNATURE_TYPES:
+                print(f"error: {unsupported_key_error(named[0], 'transaction')}", file=sys.stderr)
+                return 1
+            # The device signs with the key the transaction names, so its type picks the tree.
+            quantum = args.quantum or (named is not None and named[0] == 2)
+            signature = signer.sign_transaction(unsigned, path, quantum)
+            if named is None:
                 print(
-                    "error: the transaction names a key that is not ed25519, which the device cannot sign for",
+                    "error: the transaction's public key could not be read, so the signature was not verified",
                     file=sys.stderr,
                 )
                 return 1
-            if not ed25519_verify(public_key, hashlib.sha256(unsigned).digest(), signature):
-                print("error: the signature does not verify against the transaction's public key", file=sys.stderr)
-                return 1
-            signed = unsigned + b"\x00" + signature
+            tag, public_key = named
+            note = check_signature(tag, public_key, hashlib.sha256(unsigned).digest(), signature, "the transaction")
+            # borsh(SignedTransaction): the transaction, then the signature behind its key type.
+            signed = unsigned + bytes([tag]) + signature
             result = {
                 "transactionHash": b58encode(hashlib.sha256(unsigned).digest()),
-                "signature": "ed25519:" + b58encode(signature),
+                "signature": signature_string(signature),
                 "signedTransaction": base64.b64encode(signed).decode(),
+                "verified": note is None,
             }
+            if note:
+                result["note"] = note
             if args.json:
                 print(json.dumps(result, indent=2))
             else:
                 print(f"Transaction hash: {result['transactionHash']}")
                 print(f"Signature:        {result['signature']}")
+                if note:
+                    print(f"Note:             {note}")
                 print(f"\nSigned transaction (base64):\n{result['signedTransaction']}")
                 print("\nBroadcast with near-cli-rs:")
                 print(
@@ -584,44 +779,60 @@ def main(argv: list[str] | None = None) -> int:
             raw = base64.b64decode(extract_base64(read_input(args.delegate, args.file)))
             if raw.startswith(NEP366_PREFIX):
                 raw = raw[4:]
-            signature = signer.sign_delegate_action(raw, args.path)
-            public_key = delegate_public_key(raw)
-            if public_key is None:
+            named = delegate_public_key(raw)
+            if named is not None and named[0] not in SIGNATURE_TYPES:
+                print(f"error: {unsupported_key_error(named[0], 'delegate action')}", file=sys.stderr)
+                return 1
+            quantum = args.quantum or (named is not None and named[0] == 2)
+            signature = signer.sign_delegate_action(raw, path, quantum)
+            # The device decoded the whole action, so the type it signed with is the type of the key
+            # the action names; read the key as that type.
+            named = delegate_public_key(raw, signature_tag(signature))
+            if named is None:
                 print(
-                    "error: the delegate action names a key that is not ed25519, which the device cannot sign for",
+                    "error: the delegate action's public key could not be read, so the signature was not verified",
                     file=sys.stderr,
                 )
                 return 1
-            if not ed25519_verify(public_key, hashlib.sha256(NEP366_PREFIX + raw).digest(), signature):
-                print("error: the signature does not verify against the delegate action's public key", file=sys.stderr)
-                return 1
-            signed = raw + b"\x00" + signature
+            tag, public_key = named
+            digest = hashlib.sha256(NEP366_PREFIX + raw).digest()
+            note = check_signature(tag, public_key, digest, signature, "the delegate action")
+            signed = raw + bytes([tag]) + signature
             result = {
-                "signature": "ed25519:" + b58encode(signature),
+                "signature": signature_string(signature),
                 "signedDelegateAction": base64.b64encode(signed).decode(),
+                "verified": note is None,
             }
-            print(
-                json.dumps(result, indent=2)
-                if args.json
-                else f"Signature: {result['signature']}\nSigned delegate action (base64):\n{result['signedDelegateAction']}"
-            )
+            if note:
+                result["note"] = note
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(f"Signature: {result['signature']}")
+                if note:
+                    print(f"Note: {note}")
+                print(f"Signed delegate action (base64):\n{result['signedDelegateAction']}")
         elif args.command == "sign-message":
             nonce = base64.b64decode(args.nonce) if args.nonce else os.urandom(32)
             payload = nep413_payload(args.message, args.recipient, nonce, args.callback_url)
-            signature = signer.sign_message(payload, args.path)
-            public_key = signer.public_key(args.path)
-            if not ed25519_verify(public_key, hashlib.sha256(NEP413_PREFIX + payload).digest(), signature):
-                print("error: the signature does not verify against the device's public key", file=sys.stderr)
-                return 1
+            public_key = signer.public_key(path, quantum=args.quantum)
+            check_key_type(public_key, args.quantum)
+            tag = public_key_tag(public_key)
+            signature = signer.sign_message(payload, path, args.quantum)
+            digest = hashlib.sha256(NEP413_PREFIX + payload).digest()
+            note = check_signature(tag, public_key, digest, signature, "the device")
             result = {
-                "publicKey": "ed25519:" + b58encode(public_key),
+                "publicKey": key_string(public_key),
                 "signature": base64.b64encode(signature).decode(),
                 "nonce": base64.b64encode(nonce).decode(),
                 "recipient": args.recipient,
                 "message": args.message,
+                "verified": note is None,
             }
+            if note:
+                result["note"] = note
             print(json.dumps(result, indent=2))
-    except DeviceError as error:
+    except (DeviceError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     finally:

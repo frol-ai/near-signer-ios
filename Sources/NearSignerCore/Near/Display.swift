@@ -243,7 +243,8 @@ public enum NearFormat {
         return !previousWasSeparator
     }
 
-    /// True for named accounts (alice.near), false for implicit ones (64 hex characters, 0x…).
+    /// True for named accounts (alice.near), false for implicit ones (64 hex characters, 0x…,
+    /// 0s…, 0u…).
     public static func isNamedAccount(_ accountId: String) -> Bool {
         accountKind(accountId) == nil
     }
@@ -254,6 +255,7 @@ public enum NearFormat {
         }
         if accountId.count == 42, accountId.hasPrefix("0x") { return "ETH-implicit account" }
         if accountId.count == 42, accountId.hasPrefix("0s") { return "deterministic account" }
+        if UniversalAccount.isUniversalId(accountId) { return "universal account" }
         return nil
     }
 
@@ -380,10 +382,6 @@ public enum NearFormat {
         let warnings = isWasm ? [] : ["The code is not a WebAssembly module, so it cannot run as a contract."]
         return (fields, warnings)
     }
-
-    static func codeSummary(_ code: Data) -> String {
-        "\(code.count) bytes, sha256 " + Base58.encode(Data(SHA256.hash(data: code)))
-    }
 }
 
 // MARK: - Transaction rendering
@@ -409,9 +407,11 @@ public enum RequestRenderer {
 
         var sections = [DisplaySection(title: "Transaction", fields: overview)]
         var depositWarnings: [String] = []
+        var renderedActions: [RenderedAction] = []
         for (index, action) in tx.actions.enumerated() {
             let rendered = render(action: action, signerId: tx.signerId, receiverId: tx.receiverId,
                                   signingKey: tx.publicKey)
+            renderedActions.append(rendered)
             warnings.append(contentsOf: rendered.warnings)
             depositWarnings.append(contentsOf: rendered.depositWarning.map { [$0] } ?? [])
             sections.append(DisplaySection(
@@ -431,7 +431,8 @@ public enum RequestRenderer {
         }
         sections.append(DisplaySection(title: "Details", fields: details, isTechnical: true))
 
-        if let recognized = Recognizers.recognize(actions: tx.actions, signerId: tx.signerId, receiverId: tx.receiverId) {
+        if let recognized = activation(tx, rendered: renderedActions)
+            ?? Recognizers.recognize(actions: tx.actions, signerId: tx.signerId, receiverId: tx.receiverId) {
             // The summary's warnings come first, then every generic one except "attaches NEAR"
             // (the card shows the attached total itself).
             return RequestDisplay(title: recognized.title, symbol: recognized.symbol, network: network,
@@ -520,7 +521,19 @@ public enum RequestRenderer {
 
     public static func render(publicKeyRequest path: BIP32Path, publicKey: String?) -> RequestDisplay {
         var fields = [DisplayField("Derivation path", path.description, style: .monospace)]
-        if let publicKey { fields.append(DisplayField("Public key", publicKey, style: .monospace)) }
+        if path.keyType == .mlDsa65 {
+            fields.append(DisplayField("Account", AccountBook.defaultName(for: path)))
+        }
+        if let publicKey {
+            // A quantum-safe key is long and stored by the chain as a hash: name its account and
+            // handle, which is how it is met elsewhere.
+            if let key = PublicKey(string: publicKey), key.keyType == .mlDsa65 {
+                fields.append(DisplayField("Key type", KeyType.mlDsa65.displayName))
+                fields.append(DisplayField("Account", UniversalAccount.id(forKey: key), style: .monospace))
+                fields.append(DisplayField("On-chain handle", key.handle.description, style: .monospace))
+            }
+            fields.append(DisplayField("Public key", publicKey, style: .monospace))
+        }
         return RequestDisplay(title: "Share public key", symbol: .publicKey,
                               sections: [DisplaySection(title: "Public key request", fields: fields, isTechnical: true)])
     }
@@ -722,13 +735,87 @@ public enum RequestRenderer {
             ], warnings: warnings, nested: nested)
 
         case let .universalStateInit(raw, deposit):
-            return RenderedAction(
-                name: "Universal state init",
-                fields: [DisplayField("Account", receiverId, style: .monospace),
-                         DisplayField("State init", NearFormat.codeSummary(raw), style: .monospace),
-                         DisplayField("Deposit", NearFormat.near(deposit), style: .amount)],
-                warnings: ["Universal state init content is shown as a hash only."])
+            return universalStateInit(raw, deposit: deposit, signerId: signerId, receiverId: receiverId,
+                                      signingKey: signingKey)
         }
+    }
+
+    /// A universal state init decides which account the action creates: the id is the hash of
+    /// its bytes, so the network rejects a receiver that doesn't match, and the keys it commits
+    /// control the account from then on. Everything it commits to is shown; bytes that don't
+    /// decode are said to be unreadable rather than summarized.
+    static func universalStateInit(_ raw: Data, deposit: U128, signerId: String, receiverId: String,
+                                   signingKey: PublicKey) -> RenderedAction {
+        let derived = UniversalAccount.id(stateInit: raw)
+        var fields = [DisplayField("Account", receiverId, style: .monospace)]
+        var warnings: [String] = []
+        if derived == receiverId {
+            fields.append(DisplayField("Derived from the state init", "yes, the id matches"))
+        } else {
+            fields.append(DisplayField("Account the state init describes", derived, style: .monospace))
+            fields.append(DisplayField("Matches the receiver", "NO", style: .warning))
+            warnings.append("The state init describes account \(derived), not \(receiverId). The network rejects this transaction; it does not activate \(receiverId).")
+        }
+        if let stateInit = try? UniversalStateInit.decode(raw) {
+            fields.append(DisplayField("Contract", stateInit.code?.description ?? "none",
+                                       style: stateInit.code == nil ? .text : .monospace))
+            if stateInit.accessKeys.isEmpty {
+                fields.append(DisplayField("Keys", "none: no key controls the account", style: .warning))
+            }
+            for (index, handle) in stateInit.accessKeys.enumerated() {
+                let label = stateInit.accessKeys.count == 1 ? "Key" : "Key \(index + 1) of \(stateInit.accessKeys.count)"
+                fields.append(DisplayField(label, handle.description, style: .monospace))
+            }
+            fields.append(DisplayField("Initial storage entries", String(stateInit.data.count)))
+            // The account activates itself only with a key it commits to.
+            if signerId == receiverId, !stateInit.accessKeys.contains(signingKey.handle) {
+                fields.append(DisplayField("Signed with a committed key", "NO", style: .warning))
+                warnings.append("The key signing this transaction is not one of the keys the state init commits, so the network rejects it.")
+            }
+        } else {
+            fields.append(DisplayField("State init", "\(NearFormat.byteSize(raw.count)), not in a format NEAR Signer can read",
+                                       style: .warning))
+            warnings.append("The state init can't be decoded, so the keys and contract it would give \(receiverId) are unknown.")
+        }
+        fields.append(NearFormat.depositField(deposit))
+        return RenderedAction(name: "Universal state init", fields: fields, warnings: warnings)
+    }
+
+    /// The first transaction of a new universal account (NEP-655): the account itself signs it
+    /// with the key its state init commits, and the network creates the account from that state
+    /// init. Only the plain case gets the summary, a key-only state init whose id is both the
+    /// signer and the receiver; a state init with a contract, storage or several keys is shown
+    /// action by action. Actions that follow the state init stay next to the card.
+    static func activation(_ tx: Transaction, rendered: [RenderedAction]) -> Recognized? {
+        guard tx.signerId == tx.receiverId, UniversalAccount.isUniversalId(tx.receiverId),
+              case let .universalStateInit(raw, deposit)? = tx.actions.first,
+              let stateInit = try? UniversalStateInit.decode(raw),
+              stateInit.code == nil, stateInit.data.isEmpty, stateInit.accessKeys.count == 1,
+              let handle = stateInit.accessKeys.first,
+              UniversalAccount.id(stateInit: raw) == tx.receiverId else { return nil }
+        var fields = [
+            DisplayField("Account", tx.receiverId, style: .monospace),
+            DisplayField("Account type", "universal account"),
+            DisplayField("Key", handle.description, style: .monospace),
+            DisplayField("Key type", handle.keyType.displayName),
+        ]
+        var warnings: [String] = []
+        if handle == tx.publicKey.handle {
+            fields.append(DisplayField("What it does", "Creates \(NearFormat.shortAccountId(tx.receiverId)) on the network, controlled by the key that signs this request."))
+        } else {
+            fields.append(DisplayField("Signed with this key", "NO", style: .warning))
+            warnings.append("The key signing this transaction is not the key the account is created with, so the network rejects it.")
+        }
+        if !deposit.isZero { fields.append(NearFormat.depositField(deposit)) }
+        var sections = [DisplaySection(title: "Activate account", fields: fields)]
+        for (index, action) in rendered.enumerated().dropFirst() {
+            sections.append(DisplaySection(title: "Also, action \(index + 1) of \(rendered.count): \(action.name)", fields: action.fields))
+            sections.append(contentsOf: action.nested)
+        }
+        // The card covers the state init; its field-by-field rendering stays on demand.
+        sections.append(DisplaySection(title: rendered[0].name, fields: rendered[0].fields, isTechnical: true))
+        return Recognized(title: "Activate account \(NearFormat.shortAccountId(tx.receiverId))", symbol: .createAccount,
+                          sections: sections, warnings: warnings, coversActions: true)
     }
 
     static func title(for actions: [Action], signerId: String, receiverId: String) -> String {
@@ -752,7 +839,9 @@ public enum RequestRenderer {
         case let .transferToGasKey(_, deposit): return "Fund gas key with \(NearFormat.near(deposit))"
         case let .withdrawFromGasKey(_, amount): return "Withdraw \(NearFormat.near(amount)) from gas key"
         case let .delegateV2(signed): return "Relay meta-tx from \(signed.delegateAction.senderId)"
-        case .universalStateInit: return "Initialize \(receiverId)"
+        case let .universalStateInit(raw, _):
+            let receiver = NearFormat.shortAccountId(receiverId)
+            return UniversalAccount.id(stateInit: raw) == receiverId ? "Initialize \(receiver)" : "State init doesn't match \(receiver)"
         }
     }
 

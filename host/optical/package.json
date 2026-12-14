@@ -1,7 +1,7 @@
 {
   "name": "near-signer-optical",
   "private": true,
-  "description": "The computer side of NEAR Signer's camera transfer: codec, terminal CLI, browser page, the near-connect executor and its camera page. No runtime dependencies; the dev dependencies lint it.",
+  "description": "The computer side of NEAR Signer's camera transfer: codec, terminal CLI, browser page, the near-connect executor (with its Bluetooth transport) and its camera page. No runtime dependencies; the dev dependencies lint it.",
   "license": "MIT",
   "scripts": {
     "lint": "eslint .",
@@ -10,7 +10,7 @@
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
-    "eslint": "10.12.0",
-    "globals": "17.12.0"
+    "eslint": "10.16.0",
+    "globals": "17.14.0"
   }
 }

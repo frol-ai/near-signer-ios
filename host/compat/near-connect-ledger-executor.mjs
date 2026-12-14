@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Runs the real near-connect Ledger executor (github.com/near/near-connect-ledger) against
-// near-signer-sim in --ble-packets mode. A fake `navigator.bluetooth` forwards every GATT write
-// to the simulator and turns its replies into `characteristicvaluechanged` events, so the
-// executor's own MTU negotiation, BLE framing, chunking and APDUs are exercised unchanged.
+// near-signer-sim in --ble-packets mode. The fake `navigator.bluetooth` of fake-bluetooth.mjs
+// forwards every GATT write to the simulator and turns its replies into `characteristicvaluechanged`
+// events, so the executor's own MTU negotiation, BLE framing, chunking and APDUs are exercised
+// unchanged.
 //
 //   near-signer-sim --ble-packets --port 9998 --auto-approve &
 //   node host/compat/near-connect-ledger-executor.mjs [--executor FILE_OR_URL] [--port 9998]
@@ -16,8 +17,8 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
-import net from "node:net";
 import vm from "node:vm";
+import { makeFakeBluetooth } from "./fake-bluetooth.mjs";
 
 const args = process.argv.slice(2);
 const option = (name, fallback) => {
@@ -68,118 +69,9 @@ function verifyEd25519(publicKey, message, signature) {
 }
 const sha256 = (bytes) => new Uint8Array(crypto.createHash("sha256").update(bytes).digest());
 
-/// Fake Web Bluetooth device whose GATT server is near-signer-sim.
-function makeFakeBluetooth() {
-    const socket = net.connect({ host: "127.0.0.1", port });
-    let buffer = Buffer.alloc(0);
-    const listeners = [];
-    const deviceListeners = [];
-    let connected = false;
-    const notify = (value) => {
-        if (!connected) return;
-        for (const listener of listeners) listener({ target: { value } });
-    };
-    socket.on("data", (chunk) => {
-        buffer = Buffer.concat([buffer, chunk]);
-        while (buffer.length >= 2) {
-            const length = buffer.readUInt16BE(0);
-            if (buffer.length < 2 + length) break;
-            const packet = new Uint8Array(buffer.subarray(2, 2 + length));
-            buffer = buffer.subarray(2 + length);
-            notify(new DataView(packet.buffer, packet.byteOffset, packet.byteLength));
-        }
-    });
-    const ready = new Promise((resolve, reject) => {
-        socket.once("connect", resolve);
-        socket.once("error", reject);
-    });
-    const stats = {
-        signApdus: 0,
-        maxApdu: 0,
-        unacknowledged: 0,
-        acknowledged: 0,
-        run: 0,
-        longestRun: 0,
-    };
-    const send = (data, acknowledged) => {
-        const bytes = Buffer.from(data.buffer ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : data);
-        // Each message ends with waiting for the device's reply, which syncs the queue.
-        if (bytes[0] === 0x05 && bytes[1] === 0 && bytes[2] === 0) stats.run = 0;
-        if (acknowledged) {
-            stats.acknowledged++;
-            stats.run = 0;
-        } else {
-            stats.unacknowledged++;
-            stats.run++;
-            stats.longestRun = Math.max(stats.longestRun, stats.run);
-        }
-        // First packet of a message: 05 | seq 0000 | length | APDU…
-        if (bytes[0] === 0x05 && bytes[1] === 0 && bytes[2] === 0 && bytes.length > 6) {
-            const length = bytes.readUInt16BE(3);
-            if (bytes[5] === 0x80 && [0x02, 0x07, 0x08].includes(bytes[6])) stats.signApdus++;
-            stats.maxApdu = Math.max(stats.maxApdu, length);
-        }
-        const header = Buffer.alloc(2);
-        header.writeUInt16BE(bytes.length);
-        socket.write(Buffer.concat([header, bytes]));
-    };
-    const service = "13d63400-2c97-0004-0000-4c6564676572";
-    const writeChar = {
-        uuid: "13d63400-2c97-0004-0002-4c6564676572",
-        properties: { write: true, writeWithoutResponse: true },
-        writeValueWithoutResponse: async (data) => send(data, false),
-        writeValueWithResponse: async (data) => send(data, true),
-        writeValue: async (data) => send(data, true),
-    };
-    const notifyChar = {
-        uuid: "13d63400-2c97-0004-0001-4c6564676572",
-        properties: { notify: true },
-        addEventListener: (_name, listener) => listeners.push(listener),
-        removeEventListener: () => {},
-        startNotifications: async () => {},
-        stopNotifications: async () => {},
-    };
-    const device = {
-        name: "NEAR Signer",
-        addEventListener: (name, listener) => {
-            if (name === "gattserverdisconnected") deviceListeners.push(listener);
-        },
-        gatt: {
-            get connected() {
-                return connected;
-            },
-            connect: async () => {
-                await ready;
-                connected = true;
-            },
-            disconnect: () => {
-                if (!connected) return;
-                connected = false;
-                // Chrome fires the event asynchronously.
-                setTimeout(() => {
-                    for (const listener of deviceListeners) listener();
-                }, 0);
-            },
-            getPrimaryServices: async () => [
-                { uuid: service, getCharacteristics: async () => [writeChar, notifyChar] },
-            ],
-        },
-    };
-    return {
-        bluetooth: {
-            requestDevice: async ({ filters }) => {
-                if (!filters.some((f) => f.services.includes(service))) throw new Error("Nano X service not requested");
-                return device;
-            },
-        },
-        close: () => socket.destroy(),
-        stats,
-    };
-}
-
 async function main() {
     const source = await loadExecutor();
-    const fake = makeFakeBluetooth();
+    const fake = makeFakeBluetooth({ port });
     let registeredWallet = null;
     const window = {
         addEventListener: () => {},

@@ -46,7 +46,11 @@ func usage() -> Never {
           --host ADDR           listen address (default 127.0.0.1)
           --port N              listen port (default 9999, the Speculos APDU port)
           --seed-phrase "..."   BIP-39 phrase (default: the public BIP-39 test phrase, NEVER use with real funds)
-          --secret-key ed25519:...  single NEAR secret key instead of a phrase
+          --secret-key ed25519:...  single NEAR secret key instead of a phrase (or ml-dsa-65:<32-byte seed>)
+          --key-type ml-dsa-65  `pubkey` and `optical-frames` in the phrase's ML-DSA-65 tree (NEP-649,
+                                same paths): the quantum-safe account, whose account id is a universal
+                                account (0u…). `serve` and `optical` follow the tree the host's request
+                                names (P1 bit 0x40, or instruction bit 0x40 in the camera transfer).
           --auto-approve        approve every request (for automated tests)
           --auto-reject         reject every request
           --history FILE        persist signing history as JSON
@@ -69,6 +73,7 @@ func usage() -> Never {
 func parseOptions() -> (Options, BIP32Path) {
     var options = Options()
     var path = BIP32Path.ledgerDefault
+    var keyType = KeyType.ed25519
     var args = Array(CommandLine.arguments.dropFirst())
     if let first = args.first, !first.hasPrefix("-") {
         options.command = first
@@ -86,6 +91,12 @@ func parseOptions() -> (Options, BIP32Path) {
         case "--port": options.port = UInt16(value()) ?? { usage() }()
         case "--seed-phrase": options.seedPhrase = value()
         case "--secret-key": options.secretKey = value()
+        case "--key-type":
+            switch value() {
+            case "ed25519": keyType = .ed25519
+            case "ml-dsa-65": keyType = .mlDsa65
+            default: print("--key-type takes ed25519 or ml-dsa-65"); usage()
+            }
         case "--auto-approve": options.decision = true
         case "--auto-reject": options.decision = false
         case "--history": options.historyPath = value()
@@ -106,7 +117,7 @@ func parseOptions() -> (Options, BIP32Path) {
         }
         index += 1
     }
-    return (options, path)
+    return (options, path.inTree(keyType))
 }
 
 func loadKey(_ options: Options) -> KeyMaterial {
@@ -119,6 +130,12 @@ func loadKey(_ options: Options) -> KeyMaterial {
         print("invalid key: \(error)")
         exit(1)
     }
+}
+
+/// `ed25519:…` or `ml-dsa-65:…` for the key at `path` (a single imported key: its own tree).
+func publicKeyString(_ material: KeyMaterial, path: BIP32Path) throws -> String {
+    let key = try material.publicKey(for: material.singleKeyType.map(path.inTree) ?? path)
+    return PublicKey(raw: key)?.description ?? key.hexString
 }
 
 /// Approves on the terminal (or automatically). Requests are serialized by the signer service.
@@ -283,7 +300,7 @@ case "history":
 case "pubkey":
     let key = loadKey(options)
     do {
-        print(try key.privateKey(for: path).publicKey.nearString)
+        print(try publicKeyString(key, path: path))
     } catch {
         print("error: \(error)")
         exit(1)
@@ -374,8 +391,8 @@ case "serve":
     let material = loadKey(options)
     let vault = InMemoryKeyVault(material: material)
     let service = SignerService(vault: vault, presenter: TerminalPresenter(decision: options.decision), history: history)
-    if let key = try? material.privateKey(for: .ledgerDefault) {
-        print("public key at \(BIP32Path.ledgerDefault): \(key.publicKey.nearString)")
+    if let key = try? publicKeyString(material, path: .ledgerDefault) {
+        print("public key at \(BIP32Path.ledgerDefault): \(key)")
     }
     // Automatic refusals reach the history file in batches: write them before exiting.
     var stopSignals: [DispatchSourceSignal] = []

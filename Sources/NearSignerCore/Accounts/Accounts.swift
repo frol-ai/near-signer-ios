@@ -4,29 +4,73 @@ import Foundation
 public struct Account: Codable, Identifiable, Hashable, Sendable {
     public var id: UUID
     public var name: String
+    /// The path in its tree: `path.keyType` is the account's key type.
     public var path: BIP32Path
-    /// Raw 32-byte ed25519 public key.
+    /// Raw public key: 32 bytes ed25519, or 1952 bytes ML-DSA-65.
     public var publicKey: Data
     public var createdAt: Date
     /// Named NEAR account (such as alice.near) this key controls. Entered by the user or learned
     /// from approved transactions; the phone is offline, so it is not checked on chain.
     public var accountId: String?
 
-    public init(id: UUID = UUID(), name: String, path: BIP32Path, publicKey: Data, createdAt: Date = Date(),
-                accountId: String? = nil) {
+    /// - Parameter keyType: puts `path` in that tree; by default the tree `path` already names.
+    public init(id: UUID = UUID(), name: String, path: BIP32Path, publicKey: Data, keyType: KeyType? = nil,
+                createdAt: Date = Date(), accountId: String? = nil) {
         self.id = id
         self.name = name
-        self.path = path
+        self.path = keyType.map(path.inTree) ?? path
         self.publicKey = publicKey
         self.createdAt = createdAt
         self.accountId = accountId
     }
 
-    /// `ed25519:<base58>`, the form NEAR tools use for access keys.
-    public var publicKeyString: String { PublicKey.ed25519(publicKey).description }
+    /// The account's key type, the tree of its path.
+    public var keyType: KeyType { path.keyType }
 
-    /// The implicit account id (hex of the public key). Sending NEAR to it creates the account.
-    public var implicitAccountId: String { publicKey.hexString }
+    private enum CodingKeys: String, CodingKey {
+        case id, name, path, publicKey, keyType, createdAt, accountId
+    }
+
+    /// Lists from before the ML-DSA-65 tree are ed25519; a short-lived format kept the type next
+    /// to the path instead of in it.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        let decodedPath = try container.decode(BIP32Path.self, forKey: .path)
+        path = try container.decodeIfPresent(KeyType.self, forKey: .keyType).map(decodedPath.inTree) ?? decodedPath
+        publicKey = try container.decode(Data.self, forKey: .publicKey)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        accountId = try container.decodeIfPresent(String.self, forKey: .accountId)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(path, forKey: .path)
+        try container.encode(publicKey, forKey: .publicKey)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encodeIfPresent(accountId, forKey: .accountId)
+    }
+
+    /// The key with its type.
+    public var typedPublicKey: PublicKey {
+        keyType == .mlDsa65 ? .mlDsa65(publicKey) : .ed25519(publicKey)
+    }
+
+    /// `ed25519:<base58>` or `ml-dsa-65:<base58>`, the form NEAR tools use for access keys.
+    public var publicKeyString: String { typedPublicKey.description }
+
+    /// The account id this key alone controls: the implicit account (hex of the key) for ed25519,
+    /// the universal account (`0u…`, from the key's hash) for ML-DSA-65. Sending NEAR to it
+    /// creates the account; a universal one then activates itself with its first transaction.
+    public var implicitAccountId: String {
+        keyType == .mlDsa65 ? UniversalAccount.id(forKey: typedPublicKey) : publicKey.hexString
+    }
+
+    /// True for a key the chain stores as a hash, with no key material on it (ML-DSA-65).
+    public var isQuantumSafe: Bool { keyType == .mlDsa65 }
 
     /// The named account if there is one, else the implicit account id.
     public var address: String { accountId ?? implicitAccountId }
@@ -111,8 +155,10 @@ public struct AccountBook: Codable, Equatable, Sendable {
 
     // MARK: Paths
 
-    public static func standardPath(index: UInt32) -> BIP32Path {
-        BIP32Path(hardened: [44, 397, 0, 0, index])
+    /// Account N: `m/44'/397'/0'/0'/N'`, the family NEAR wallets use for Ledger accounts, in the
+    /// ed25519 tree or the ML-DSA-65 one (NEP-649 uses the same paths).
+    public static func standardPath(index: UInt32, keyType: KeyType = .ed25519) -> BIP32Path {
+        BIP32Path(hardened: [44, 397, 0, 0, index], keyType: keyType)
     }
 
     public static func standardIndex(of path: BIP32Path) -> UInt32? {
@@ -131,16 +177,23 @@ public struct AccountBook: Codable, Equatable, Sendable {
     }
 
     public static func defaultName(for path: BIP32Path) -> String {
-        standardIndex(of: path).map { "Account \($0)" } ?? "Custom account"
+        guard let index = standardIndex(of: path) else {
+            return path.keyType == .mlDsa65 ? "Custom quantum-safe account" : "Custom account"
+        }
+        return path.keyType == .mlDsa65 ? "Quantum-safe account \(index)" : "Account \(index)"
     }
 
-    /// The lowest unused account number, starting at 1 (the Ledger default path).
-    public var nextStandardPath: BIP32Path {
-        let used = Set(accounts.compactMap(\.index))
+    /// The lowest unused account number in `keyType`'s tree, starting at 1 (the Ledger default
+    /// path).
+    public func nextStandardPath(keyType: KeyType = .ed25519) -> BIP32Path {
+        let used = Set(accounts.filter { $0.keyType == keyType }.compactMap(\.index))
         var index: UInt32 = 1
         while used.contains(index) { index += 1 }
-        return AccountBook.standardPath(index: index)
+        return AccountBook.standardPath(index: index, keyType: keyType)
     }
+
+    /// The lowest unused ed25519 account number.
+    public var nextStandardPath: BIP32Path { nextStandardPath(keyType: .ed25519) }
 
     // MARK: Lookup
 
@@ -154,8 +207,12 @@ public struct AccountBook: Codable, Equatable, Sendable {
 
     // MARK: Editing
 
+    /// - Parameter keyType: puts `path` in that tree (a single imported key names its own); by
+    ///   default the tree `path` names.
     @discardableResult
-    public mutating func add(path: BIP32Path, publicKey: Data, name: String? = nil, date: Date = Date()) throws -> Account {
+    public mutating func add(path: BIP32Path, publicKey: Data, keyType: KeyType? = nil, name: String? = nil,
+                             date: Date = Date()) throws -> Account {
+        let path = keyType.map(path.inTree) ?? path
         guard AccountBook.isValidAccountPath(path) else { throw AccountError.invalidPath(path.description) }
         guard account(for: path) == nil else { throw AccountError.duplicatePath(path.description) }
         let trimmed = AccountBook.clean(name ?? "")
@@ -193,10 +250,14 @@ public struct AccountBook: Codable, Equatable, Sendable {
         String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxNameLength))
     }
 
+    /// Standard accounts first, by number, ed25519 before quantum-safe at the same number; custom
+    /// paths last, oldest first.
     private mutating func sort() {
         accounts.sort { lhs, rhs in
             switch (lhs.index, rhs.index) {
-            case let (left?, right?): return left < right
+            case let (left?, right?):
+                if left != right { return left < right }
+                return lhs.keyType == .ed25519 && rhs.keyType == .mlDsa65
             case (.some, nil): return true
             case (nil, .some): return false
             case (nil, nil): return lhs.createdAt < rhs.createdAt

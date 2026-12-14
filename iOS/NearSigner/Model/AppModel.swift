@@ -35,6 +35,8 @@ final class AppModel {
 
     // Approval
     var pendingRequest: ApprovalRequest?
+    /// When the pending request is rejected by itself (`approvalTimeout` after it was shown).
+    private(set) var pendingDeadline: Date?
     /// A large request that is still arriving (shown with progress and a Cancel button).
     private(set) var receiving: ReceiveProgress?
     private(set) var isCancellingReceive = false
@@ -49,6 +51,8 @@ final class AppModel {
     private(set) var bleStatus: BLEStatus = .off
     private(set) var bridgeStatus: BridgeStatus = .off
     private(set) var networkAvailable = false
+    /// Bumped when the phone's Face ID or passcode changed, so views that show them redraw.
+    private(set) var authenticationRevision = 0
     /// False until SwiftUI reports the scene active, so the privacy shield covers the launch and
     /// the lock screen sees the change to active.
     private(set) var isSceneActive = false
@@ -125,7 +129,9 @@ final class AppModel {
     init() {
         defaults.register(defaults: [
             "appearance": AppAppearance.system.rawValue,
-            "bluetoothEnabled": true,
+            // Ledger mode: Bluetooth for apps that ask for a Ledger. Off until turned on; the
+            // camera transfer needs no radio.
+            "bluetoothEnabled": false,
             "requirePairing": true,
             "autoSharePublicKeys": true,
             "appLock": true,
@@ -246,7 +252,11 @@ final class AppModel {
 
     func setSceneActive(_ active: Bool) {
         isSceneActive = active
-        if active { unlockedWhileInactive = false }
+        if active {
+            unlockedWhileInactive = false
+            // Face ID or the passcode may have been changed in the Settings app meanwhile.
+            if SecureKeyVault.refreshDeviceAuthentication() { authenticationRevision += 1 }
+        }
         if !active {
             // Automatic refusals are written in batches; write them before iOS may suspend the app.
             let store = historyStore
@@ -464,13 +474,29 @@ final class AppModel {
 
     var activeWallet: Wallet? { wallets.activeWallet }
 
-    /// Adds a wallet from a recovery phrase or private key and makes it active.
+    /// Adds a wallet from a recovery phrase (`phraseWords` long; 24 words also get a quantum-safe
+    /// account) or a private key, and makes it active.
     @discardableResult
-    func addWallet(_ material: KeyMaterial, name: String = "") -> Bool {
+    func addWallet(_ material: KeyMaterial, name: String = "", phraseWords: Int? = nil) -> Bool {
         let isFirst = !hasKey
         do {
-            try vault.addWallet(material, name: name)
+            try vault.addWallet(material, name: name, phraseWords: phraseWords)
             // The user is in the app (onboarding has no lock): don't lock them out of it.
+            isUnlocked = true
+            if isFirst { showConnectIntro = true }
+            return true
+        } catch {
+            report(error)
+            return false
+        }
+    }
+
+    /// Makes a Secure Enclave key wallet (an ML-DSA-65 key the enclave holds) and makes it active.
+    @discardableResult
+    func addQuantumSafeWallet(name: String = "") -> Bool {
+        let isFirst = !hasKey
+        do {
+            try vault.addQuantumSafeWallet(name: name)
             isUnlocked = true
             if isFirst { showConnectIntro = true }
             return true
@@ -635,6 +661,7 @@ final class AppModel {
         if let current = pendingRequest { resolve(current.id, approved: false) }
         continuations[request.id] = continuation
         pendingRequest = request
+        pendingDeadline = Date().addingTimeInterval(TimeInterval(AppModel.approvalTimeout.components.seconds))
         UINotificationFeedbackGenerator().notificationOccurred(.warning)
         let id = request.id
         Task { [weak self] in
@@ -645,7 +672,10 @@ final class AppModel {
 
     /// Called by the approval screen (and by the timeout).
     func resolve(_ id: UUID, approved: Bool) {
-        if pendingRequest?.id == id { pendingRequest = nil }
+        if pendingRequest?.id == id {
+            pendingRequest = nil
+            pendingDeadline = nil
+        }
         continuations.removeValue(forKey: id)?.resume(returning: approved)
     }
 
@@ -814,10 +844,9 @@ final class AppModel {
         switch result {
         case let .success(data):
             cameraTransfer = .response(OpticalResponse(sessionId: sessionId, status: .ok, result: data))
-        case .failure(.userRejected):
-            // Whoever rejected it is at the computer; the last-result card says so.
-            cameraTransfer = nil
         case let .failure(status):
+            // Declined too: its code tells the computer, which then closes its window calmly
+            // instead of waiting for an answer.
             cameraTransfer = .response(OpticalResponse(sessionId: sessionId, status: status, result: Data()))
         }
     }
@@ -900,6 +929,7 @@ final class AppModel {
 
 extension AppModel {
     var securityItems: [SecurityItem] {
+        _ = authenticationRevision
         let enclave = SecureKeyVault.usesSecureEnclave
         let passcode = SecureKeyVault.deviceHasPasscode
         let offline = !networkAvailable

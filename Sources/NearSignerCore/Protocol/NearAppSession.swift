@@ -13,6 +13,8 @@ public actor NearAppSession {
     private var onDashboard = false
 
     private var pendingIns: UInt8?
+    /// The tree bit of the request being received; every chunk carries the same.
+    private var pendingTree: UInt8 = 0
     private var pendingData = Data()
     // Progress of the request being received.
     private var pendingID = UUID()
@@ -56,6 +58,7 @@ public actor NearAppSession {
 
     private func clearPending() {
         pendingIns = nil
+        pendingTree = 0
         pendingData = Data()
         reportedBytes = 0
     }
@@ -97,8 +100,9 @@ public actor NearAppSession {
 
         case (NearAPDU.cla, NearAPDU.insGetPublicKey), (NearAPDU.cla, NearAPDU.insGetWalletId):
             reset()
-            let path = try parsePath(command.data)
-            let display = command.ins == NearAPDU.insGetWalletId || command.p1 == NearAPDU.p1GetPublicKeyDisplay
+            let path = try parsePath(command.data, p1: command.p1)
+            let display = command.ins == NearAPDU.insGetWalletId
+                || command.p1 & ~NearAPDU.p1MlDsa65 == NearAPDU.p1GetPublicKeyDisplay
             switch await service.publicKey(path: path, display: display, transport: transport) {
             case let .success(key): return key
             case let .failure(status): throw status
@@ -120,14 +124,16 @@ public actor NearAppSession {
     }
 
     private func handleSignChunk(_ command: APDUCommand) async throws -> Data {
-        guard command.p1 == NearAPDU.p1More || command.p1 == NearAPDU.p1Last else {
+        let position = command.p1 & ~NearAPDU.p1MlDsa65
+        guard position == NearAPDU.p1More || position == NearAPDU.p1Last else {
             reset()
             throw StatusWord.wrongP1P2
         }
-        if pendingIns != command.ins {
-            // A different instruction starts a new request.
+        if pendingIns != command.ins || pendingTree != command.p1 & NearAPDU.p1MlDsa65 {
+            // A different instruction (or tree) starts a new request.
             reset()
             pendingIns = command.ins
+            pendingTree = command.p1 & NearAPDU.p1MlDsa65
             pendingID = UUID()
             pendingStart = Date()
         }
@@ -154,7 +160,7 @@ public actor NearAppSession {
             await service.recordCancelledReceive(progress, kind: kind)
             throw StatusWord.userRejected
         }
-        guard command.p1 == NearAPDU.p1Last else {
+        guard position == NearAPDU.p1Last else {
             if progress.received >= NearAppSession.progressThreshold,
                reportedBytes == 0 || progress.received - reportedBytes >= NearAppSession.progressStep {
                 reportedBytes = progress.received
@@ -173,8 +179,10 @@ public actor NearAppSession {
         reportedBytes = 0
         reset()
         guard data.count >= NearAPDU.pathLength else { throw StatusWord.wrongLength }
-        let path = try parsePath(data.prefix(NearAPDU.pathLength))
+        let path = try parsePath(data.prefix(NearAPDU.pathLength), p1: command.p1)
         let payload = Data(data.dropFirst(NearAPDU.pathLength))
+        // The answer is the raw key or signature of whichever type the path's account has: 32 or
+        // 1952 bytes of key, 64 or 3309 of signature. Hosts tell them apart by length.
         switch await service.sign(kind: kind, path: path, payload: payload, transport: transport) {
         case let .success(signature): return signature
         case let .failure(status): throw status
@@ -182,10 +190,12 @@ public actor NearAppSession {
     }
 
     /// Exactly 5 hardened levels under `44'/397'` (NEAR's coin type), so a host cannot use this
-    /// seed's keys for other chains.
-    private func parsePath(_ data: Data) throws -> BIP32Path {
+    /// seed's keys for other chains; in the tree P1's bit `0x40` names (ML-DSA-65, NEP-649), else
+    /// ed25519.
+    private func parsePath(_ data: Data, p1: UInt8) throws -> BIP32Path {
+        let keyType: KeyType = p1 & NearAPDU.p1MlDsa65 != 0 ? .mlDsa65 : .ed25519
         guard data.count == NearAPDU.pathLength,
-              let path = BIP32Path(serialized: data), AccountBook.isValidAccountPath(path) else {
+              let path = BIP32Path(serialized: data, keyType: keyType), AccountBook.isValidAccountPath(path) else {
             throw StatusWord.badPath
         }
         return path

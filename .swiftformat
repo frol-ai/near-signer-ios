@@ -1,6 +1,6 @@
 # SwiftFormat (github.com/nicklockwood/SwiftFormat). Only layout, whitespace and a few safe
 # clean-ups run, so the code keeps its own idioms. Apply with scripts/format.sh; CI checks it.
---minversion 0.63.0
+--minversion 0.64.7
 --swiftversion 5.9
 --exclude .build,**/DerivedData,Tests/NearSignerCoreTests/Fixtures.swift
 

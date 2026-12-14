@@ -42,6 +42,30 @@ response="$(node host/optical/near-signer-qr.mjs sign-tx --tx-file "$deploy_tx" 
 node host/optical/near-signer-qr.mjs verify --response "$response" --session-id 0badcafe --tx-file "$deploy_tx" \
     --public-key ed25519:EHk3HArKPRpX7564aTMD7VJdbQRoWA9JvJaEvbta2iSz
 
+echo "== executor Bluetooth transport <-> near-signer-sim --ble-packets"
+# The near-connect executor's own Web Bluetooth transport (host/optical/executor/ble.js) against
+# the simulator's BLE packets, through the same fake navigator.bluetooth as the compat harness:
+# framing, APDUs, status words, classic and quantum-safe keys and signatures.
+node host/optical/test_ble.mjs
+
+echo "== camera transfer, quantum-safe account: node sender -> near-signer-sim optical -> node check"
+# The phrase's quantum-safe account 1 (m/44'/397'/0'/0'/1' in the ML-DSA-65 tree, NEP-649) signs a
+# transfer that names it; the key type follows the transaction's key. Its answer is 3309 bytes, which a phone shows as a loop of NSR1: codes;
+# here it is the text, as pasting carries it. Node has no ML-DSA, so it checks the answer's type
+# and shape (verified: false); the Rust step verifies it.
+pq_key="$(.build/debug/near-signer-sim pubkey --key-type ml-dsa-65 2> /dev/null)"
+pq_tx="$(node --input-type=module -e '
+import { buildTransaction } from "./host/optical/borsh.mjs";
+const [key] = process.argv.slice(1);
+const tx = buildTransaction({ signerId: "alice.testnet", publicKey: key, nonce: 7n, receiverId: "bob.testnet",
+    blockHash: new Uint8Array(32).fill(9), actions: [{ type: "Transfer", params: { deposit: 10n ** 24n } }] });
+process.stdout.write(Buffer.from(tx).toString("base64"));
+' "$pq_key")"
+response="$(node host/optical/near-signer-qr.mjs sign-tx --tx "$pq_tx" --frames-out 400 --loss 0.3 --shuffle \
+    --session-id 0badcafe --seed 7 | .build/debug/near-signer-sim optical --auto-approve)"
+node host/optical/near-signer-qr.mjs verify --response "$response" --session-id 0badcafe --tx "$pq_tx" \
+    --public-key "$pq_key" | grep -q '"keyType": "ml-dsa-65"'
+
 echo "== camera transfer: rust sender -> near-signer-sim optical -> rust verify"
 # The third implementation (host/rust/near-signer-qr, for near-cli-rs) on the same pipe.
 if command -v cargo > /dev/null; then
@@ -55,6 +79,11 @@ if command -v cargo > /dev/null; then
         --fragment-size 800 --session-id 0badcafe --seed 7 | .build/debug/near-signer-sim optical --auto-approve)"
     "$rust_qr" verify --response "$response" --session-id 0badcafe --tx-file "$deploy_tx" \
         --public-key ed25519:EHk3HArKPRpX7564aTMD7VJdbQRoWA9JvJaEvbta2iSz
+    # The quantum-safe answer, verified for real (the crate has ML-DSA-65).
+    response="$("$rust_qr" sign-tx --tx "$pq_tx" --frames-out 400 --loss 0.3 --shuffle \
+        --session-id 0badcafe --seed 7 | .build/debug/near-signer-sim optical --auto-approve)"
+    "$rust_qr" verify --response "$response" --session-id 0badcafe --tx "$pq_tx" --public-key "$pq_key" \
+        | grep -q '"verified": true'
 else
     echo "skipped: cargo is not installed"
 fi

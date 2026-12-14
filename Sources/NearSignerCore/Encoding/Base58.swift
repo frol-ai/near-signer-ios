@@ -35,9 +35,10 @@ public enum Base58 {
             + String(decoding: significant.map { alphabet[Int($0)] }, as: UTF8.self)
     }
 
-    /// Longest accepted input: decoding is quadratic, and the largest value this signer handles
-    /// (an ML-DSA-65 public key, 1,952 bytes) is about 2,700 characters.
-    public static let maxDecodeLength = 4096
+    /// Longest accepted input: decoding is quadratic, and the largest value this signer reads (an
+    /// expanded ML-DSA-65 secret key, 4,032 bytes, which it recognizes to refuse it) is about
+    /// 5,510 characters.
+    public static let maxDecodeLength = 5600
 
     public static func decode(_ string: String) -> Data? {
         guard string.utf8.count <= maxDecodeLength else { return nil }

@@ -12,6 +12,59 @@ enum Limits {
     static let stateInitEntries = 10_000
 }
 
+/// The key types NEAR accepts, with the sizes of their raw public keys and signatures.
+public enum KeyType: String, Codable, Sendable, CaseIterable {
+    case ed25519
+    case secp256k1
+    /// ML-DSA-65 (FIPS 204), the post-quantum type. The chain stores and lists such a key by its
+    /// 32-byte handle (`ml-dsa-65-hash:…`), while transactions carry the full key.
+    case mlDsa65
+
+    public var publicKeyLength: Int {
+        switch self {
+        case .ed25519: return 32
+        case .secp256k1: return 64
+        case .mlDsa65: return 1952
+        }
+    }
+
+    public var signatureLength: Int {
+        switch self {
+        case .ed25519: return 64
+        case .secp256k1: return 65
+        case .mlDsa65: return 3309
+        }
+    }
+
+    /// The prefix of the string form (`ed25519:…`, `ml-dsa-65:…`), as nearcore spells it.
+    public var nearName: String {
+        switch self {
+        case .ed25519: return "ed25519"
+        case .secp256k1: return "secp256k1"
+        case .mlDsa65: return "ml-dsa-65"
+        }
+    }
+
+    /// Longest base58 text of a public key of this type (`floor(bits × log58(2)) + 1`); longer
+    /// input is refused before decoding, which is quadratic.
+    var maxBase58Length: Int {
+        switch self {
+        case .ed25519: return 44
+        case .secp256k1: return 88
+        case .mlDsa65: return 2666
+        }
+    }
+
+    /// How the type is named to a person.
+    public var displayName: String {
+        switch self {
+        case .ed25519: return "Ed25519"
+        case .secp256k1: return "secp256k1"
+        case .mlDsa65: return "ML-DSA-65 (post-quantum)"
+        }
+    }
+}
+
 public enum PublicKey: Equatable, Hashable, Sendable, CustomStringConvertible {
     case ed25519(Data)    // tag 0, 32 bytes
     case secp256k1(Data)  // tag 1, 64 bytes
@@ -35,21 +88,128 @@ public enum PublicKey: Equatable, Hashable, Sendable, CustomStringConvertible {
         }
     }
 
-    /// Parses `ed25519:<base58>` (the only kind this signer uses).
+    public var keyType: KeyType {
+        switch self {
+        case .ed25519: return .ed25519
+        case .secp256k1: return .secp256k1
+        case .mlDsa65: return .mlDsa65
+        }
+    }
+
+    /// The key bytes without the type tag.
+    public var raw: Data {
+        switch self {
+        case let .ed25519(bytes), let .secp256k1(bytes), let .mlDsa65(bytes): return bytes
+        }
+    }
+
+    /// A key typed by its length, as the phone answers a public key request: 32 bytes are
+    /// ed25519, 1,952 bytes ML-DSA-65. Nothing else is accepted (hosts never answer with a
+    /// secp256k1 key, so 64 bytes are refused rather than guessed).
+    public init?(raw: Data) {
+        switch raw.count {
+        case KeyType.ed25519.publicKeyLength: self = .ed25519(raw)
+        case KeyType.mlDsa65.publicKeyLength: self = .mlDsa65(raw)
+        default: return nil
+        }
+    }
+
+    init?(type: KeyType, raw: Data) {
+        guard raw.count == type.publicKeyLength else { return nil }
+        switch type {
+        case .ed25519: self = .ed25519(raw)
+        case .secp256k1: self = .secp256k1(raw)
+        case .mlDsa65: self = .mlDsa65(raw)
+        }
+    }
+
+    /// Parses `ed25519:<base58>`, `secp256k1:<base58>` or `ml-dsa-65:<base58>`; the bytes must
+    /// have exactly the type's length.
     public init?(string: String) {
         let trimmed = string.trimmingCharacters(in: .whitespaces)
-        // 32 bytes are at most 44 base58 characters; refuse longer input before decoding it.
-        guard trimmed.hasPrefix("ed25519:"), trimmed.count <= 8 + 44,
-              let bytes = Base58.decode(String(trimmed.dropFirst(8))), bytes.count == 32 else { return nil }
-        self = .ed25519(bytes)
+        guard let colon = trimmed.firstIndex(of: ":"),
+              let type = KeyType.allCases.first(where: { $0.nearName == trimmed[..<colon] }) else { return nil }
+        let encoded = trimmed[trimmed.index(after: colon)...]
+        guard encoded.count <= type.maxBase58Length, let bytes = Base58.decode(String(encoded)),
+              let key = PublicKey(type: type, raw: bytes) else { return nil }
+        self = key
+    }
+
+    public var description: String {
+        keyType.nearName + ":" + Base58.encode(raw)
+    }
+
+    /// Domain separation of the ML-DSA-65 key hash (nearcore `ML_DSA_65_PUBKEY_HASH_DOMAIN`).
+    static let mlDsa65HandleDomain = Data("near:ml-dsa-65-pubkey-hash:v1".utf8)
+
+    /// The key as the chain stores it in an account: ed25519 and secp256k1 keys as they are, an
+    /// ML-DSA-65 key as SHA3-256 of the domain string followed by the raw key.
+    public var handle: PublicKeyHandle {
+        switch self {
+        case let .ed25519(bytes): return .ed25519(bytes)
+        case let .secp256k1(bytes): return .secp256k1(bytes)
+        case let .mlDsa65(bytes): return .mlDsa65Hash(SHA3.hash256(PublicKey.mlDsa65HandleDomain + bytes))
+        }
+    }
+}
+
+/// nearcore's `PublicKeyHandle`: how an account's access keys are stored and how a universal
+/// account's state init names them. Tag 2 (the full ML-DSA-65 key) never appears here.
+public enum PublicKeyHandle: Equatable, Hashable, Comparable, Sendable, CustomStringConvertible {
+    case ed25519(Data)      // tag 0, 32 bytes
+    case secp256k1(Data)    // tag 1, 64 bytes
+    case mlDsa65Hash(Data)  // tag 3, 32 bytes
+
+    static func decode(_ reader: inout BorshReader) throws -> PublicKeyHandle {
+        let tag = try reader.readU8()
+        switch tag {
+        case 0: return .ed25519(try reader.readFixed(32))
+        case 1: return .secp256k1(try reader.readFixed(64))
+        case 3: return .mlDsa65Hash(try reader.readFixed(32))
+        default: throw BorshError.invalidEnumTag(type: "PublicKeyHandle", tag: tag)
+        }
+    }
+
+    func encode(_ writer: inout BorshWriter) {
+        writer.writeU8(tag)
+        writer.writeFixed(bytes)
+    }
+
+    var tag: UInt8 {
+        switch self {
+        case .ed25519: return 0
+        case .secp256k1: return 1
+        case .mlDsa65Hash: return 3
+        }
+    }
+
+    var bytes: Data {
+        switch self {
+        case let .ed25519(bytes), let .secp256k1(bytes), let .mlDsa65Hash(bytes): return bytes
+        }
+    }
+
+    /// The type of key the handle stands for.
+    public var keyType: KeyType {
+        switch self {
+        case .ed25519: return .ed25519
+        case .secp256k1: return .secp256k1
+        case .mlDsa65Hash: return .mlDsa65
+        }
     }
 
     public var description: String {
         switch self {
         case let .ed25519(bytes): return "ed25519:" + Base58.encode(bytes)
         case let .secp256k1(bytes): return "secp256k1:" + Base58.encode(bytes)
-        case let .mlDsa65(bytes): return "ml-dsa-65:" + Base58.encode(bytes)
+        case let .mlDsa65Hash(hash): return "ml-dsa-65-hash:" + Base58.encode(hash)
         }
+    }
+
+    /// The order of nearcore's derived `Ord`: by tag, then by the bytes. A state init's key set is
+    /// sorted this way.
+    public static func < (lhs: PublicKeyHandle, rhs: PublicKeyHandle) -> Bool {
+        lhs.tag != rhs.tag ? lhs.tag < rhs.tag : lhs.bytes.lexicographicallyPrecedes(rhs.bytes)
     }
 }
 
@@ -76,12 +236,33 @@ public enum Signature: Equatable, Sendable, CustomStringConvertible {
         }
     }
 
-    public var description: String {
+    public var keyType: KeyType {
         switch self {
-        case let .ed25519(bytes): return "ed25519:" + Base58.encode(bytes)
-        case let .secp256k1(bytes): return "secp256k1:" + Base58.encode(bytes)
-        case let .mlDsa65(bytes): return "ml-dsa-65:" + Base58.encode(bytes)
+        case .ed25519: return .ed25519
+        case .secp256k1: return .secp256k1
+        case .mlDsa65: return .mlDsa65
         }
+    }
+
+    /// The signature bytes without the type tag.
+    public var raw: Data {
+        switch self {
+        case let .ed25519(bytes), let .secp256k1(bytes), let .mlDsa65(bytes): return bytes
+        }
+    }
+
+    /// A signature typed by its length, as the phone answers a signing request: 64 bytes are
+    /// ed25519, 3,309 bytes ML-DSA-65. Nothing else is accepted.
+    public init?(raw: Data) {
+        switch raw.count {
+        case KeyType.ed25519.signatureLength: self = .ed25519(raw)
+        case KeyType.mlDsa65.signatureLength: self = .mlDsa65(raw)
+        default: return nil
+        }
+    }
+
+    public var description: String {
+        keyType.nearName + ":" + Base58.encode(raw)
     }
 }
 
