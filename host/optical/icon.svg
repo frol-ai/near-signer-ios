@@ -1,1 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0d0d10"/><rect x="14" y="14" width="14" height="14" fill="#fff"/><rect x="36" y="14" width="14" height="14" fill="#fff"/><rect x="14" y="36" width="14" height="14" fill="#fff"/><rect x="38" y="38" width="4" height="4" fill="#3fb68b"/><rect x="46" y="38" width="4" height="4" fill="#3fb68b"/><rect x="42" y="42" width="4" height="4" fill="#3fb68b"/><rect x="38" y="46" width="4" height="4" fill="#3fb68b"/><rect x="46" y="46" width="4" height="4" fill="#3fb68b"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- The app icon, iOS/NearSigner/AppIcon.icon, as a flat drawing: same shapes, positions and colors. -->
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#18262e"/>
+      <stop offset="1" stop-color="#3f8e6c"/>
+    </linearGradient>
+    <linearGradient id="shield" x1="0" y1="0" x2="0" y2="1.05">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="1" stop-color="#dff4ed" stop-opacity=".8"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="230" fill="url(#background)"/>
+  <path transform="translate(512 507) scale(1.16) translate(-512 -512)" fill="url(#shield)" d="M335 225H689C750 225 799 262 799 335V560C799 690 668 778 550 830C526 841 498 841 474 830C356 778 225 690 225 560V335C225 262 274 225 335 225Z"/>
+  <path transform="translate(512 518.196) scale(1.2) translate(-512 -512) translate(359 337) scale(3.4)" d="M72.2 4.6L53.4 32.5c-1.3 1.9 1.2 4.2 3 2.6L74.9 19c.5-.4 1.2-.1 1.2.6v50.3c0 .7-.9 1-1.3.5L18.5 3.3C16.7 1.2 14.1 0 11.3 0h-2C4.2 0 0 4.2 0 9.4v71.2C0 85.8 4.2 90 9.4 90c3.3 0 6.4-1.7 8.2-4.6l18.8-27.9c1.3-1.9-1.2-4.2-3-2.6L15.1 70.8c-.5.4-1.2.1-1.2-.6V20.1c0-.7.9-1 1.3-.5l56.2 67.2c1.8 2.1 4.4 3.3 7.2 3.3h2c5.2 0 9.4-4.2 9.4-9.4V9.4C90 4.2 85.8 0 80.6 0c-3.4 0-6.5 1.7-8.4 4.6z"/>
+</svg>
