@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-prettier=prettier@3.9.9
+prettier=prettier@3.10.1
 # The Rust crate is formatted when cargo is installed (CI's rust job always checks it).
 rust_manifest=host/rust/near-signer-qr/Cargo.toml
 # host/optical/vendor/ is third-party code; near-signer-qr-executor.js and near-signer-qr-camera.html

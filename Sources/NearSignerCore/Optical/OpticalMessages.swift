@@ -45,8 +45,8 @@ public struct OpticalRequest: Equatable, Sendable {
         guard let kind = Kind(rawValue: bytes[0] & ~(OpticalRequest.compressedFlag | OpticalRequest.mlDsa65Flag)) else {
             return .failure(.insNotSupported)
         }
-        guard let path = BIP32Path(serialized: bytes.subdata(in: 1..<headerLength),
-                                   keyType: bytes[0] & OpticalRequest.mlDsa65Flag != 0 ? .mlDsa65 : .ed25519),
+        let keyType: KeyType = bytes[0] & OpticalRequest.mlDsa65Flag != 0 ? .mlDsa65 : .ed25519
+        guard let path = BIP32Path(serialized: bytes.subdata(in: 1..<headerLength), keyType: keyType),
               AccountBook.isValidAccountPath(path) else { return .failure(.badPath) }
         var payload = bytes.subdata(in: headerLength..<bytes.count)
         if bytes[0] & OpticalRequest.compressedFlag != 0 {

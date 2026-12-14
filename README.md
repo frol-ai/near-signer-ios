@@ -883,7 +883,7 @@ scripts/format.sh --check                        # what CI runs: change nothing,
 
 It runs SwiftFormat on Swift (`.swiftformat`: layout and whitespace only, so the code keeps its own
 idioms), Ruff on Python (`ruff.toml`), Prettier on JavaScript (`.prettierrc.json`) and ShellCheck on
-the shell scripts. CI uses SwiftFormat 0.63.0, Ruff 0.16.9 and Prettier 3.9.9; other versions can
+the shell scripts. CI uses SwiftFormat 0.64.7, Ruff 0.17.6 and Prettier 3.10.1; other versions can
 format a few lines differently. `.editorconfig` gives editors, Xcode included, the same basics.
 
 ## Key derivation notes

@@ -28,8 +28,8 @@ changing behavior.
 - `scripts/test-all.sh`: every test that needs no phone (Swift, Python e2e, near-connect, the
   camera transfer through `near-signer-sim optical` from the JavaScript and, when cargo is
   installed, the Rust sender). Needs Swift, python3 and Node.js; Rust is optional.
-- `scripts/format.sh` formats; `scripts/format.sh --check` is the CI gate (SwiftFormat 0.63.0,
-  Ruff 0.16.9, Prettier 3.9.9, ESLint from `host/optical/package.json`, ShellCheck).
+- `scripts/format.sh` formats; `scripts/format.sh --check` is the CI gate (SwiftFormat 0.64.7,
+  Ruff 0.17.6, Prettier 3.10.1, ESLint from `host/optical/package.json`, ShellCheck).
 - In `host/optical`: `npm run lint`, `npm test` (the codec's unit tests), `npm run build`
   (rebuilds the committed `near-signer-qr-executor.js`; CI fails if it differs).
 - `scripts/regenerate-fixtures.sh`: rebuilds `Tests/NearSignerCoreTests/Fixtures.swift` and

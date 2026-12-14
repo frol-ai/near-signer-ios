@@ -6,7 +6,7 @@ import PackageDescription
 // On Apple platforms it uses CryptoKit. On Linux it uses swift-crypto, which exposes the same API.
 #if os(Linux)
 let packageDependencies: [Package.Dependency] = [
-    .package(url: "https://github.com/apple/swift-crypto.git", "3.0.0"..<"5.0.0"),
+    .package(url: "https://github.com/apple/swift-crypto.git", "3.0.0"..<"6.0.0"),
 ]
 let cryptoDependencies: [Target.Dependency] = [
     .product(name: "Crypto", package: "swift-crypto"),

@@ -60,14 +60,14 @@ pub mod base45 {
 
     pub fn encode(bytes: &[u8]) -> String {
         let mut text = String::with_capacity(bytes.len().div_ceil(2) * 3);
-        let mut chunks = bytes.chunks_exact(2);
-        for pair in &mut chunks {
-            let value = usize::from(pair[0]) << 8 | usize::from(pair[1]);
+        let (pairs, rest) = bytes.as_chunks::<2>();
+        for pair in pairs {
+            let value = usize::from(u16::from_be_bytes(*pair));
             text.push(ALPHABET[value % 45] as char);
             text.push(ALPHABET[value / 45 % 45] as char);
             text.push(ALPHABET[value / 45 / 45] as char);
         }
-        if let [last] = chunks.remainder() {
+        if let [last] = rest {
             let value = usize::from(*last);
             text.push(ALPHABET[value % 45] as char);
             text.push(ALPHABET[value / 45] as char);
@@ -279,7 +279,7 @@ pub fn fountain_indexes(session_id: u32, sequence: u32, fragment_count: usize) -
     // Even blocks of K frames carry the fragments in order, so every fragment passes by within 2K
     // frames whenever the phone starts watching; odd blocks mix them to fill in what was missed.
     let count = fragment_count as u32;
-    if (sequence / count) % 2 == 0 {
+    if (sequence / count).is_multiple_of(2) {
         return vec![(sequence % count) as usize];
     }
     let mut next = fountain_generator(session_id, sequence);
@@ -303,7 +303,7 @@ pub fn fountain_indexes(session_id: u32, sequence: u32, fragment_count: usize) -
 /// when the frame mixes thousands.
 pub fn fountain_degree(session_id: u32, sequence: u32, fragment_count: usize) -> usize {
     assert!(fragment_count > 0, "a transfer has at least one fragment");
-    if (sequence / fragment_count as u32) % 2 == 0 {
+    if (sequence / fragment_count as u32).is_multiple_of(2) {
         return 1;
     }
     soliton_degree(fountain_generator(session_id, sequence)(), fragment_count)
@@ -1982,7 +1982,7 @@ pub mod terminal {
         let digits = n.to_string();
         let mut out = String::with_capacity(digits.len() + digits.len() / 3);
         for (i, c) in digits.chars().enumerate() {
-            if i > 0 && (digits.len() - i) % 3 == 0 {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
                 out.push(' ');
             }
             out.push(c);
