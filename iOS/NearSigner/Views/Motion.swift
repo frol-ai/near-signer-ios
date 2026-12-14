@@ -31,7 +31,7 @@ struct StepLabel: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            ForEach(1 ... total, id: \.self) { index in
+            ForEach(1...total, id: \.self) { index in
                 Capsule()
                     .fill(index <= step ? Color.accentColor : Color.secondary.opacity(0.3))
                     .frame(width: index == step ? 18 : 6, height: 6)
@@ -104,11 +104,13 @@ struct ScanReticle: View {
             let arm = rect.width * 0.18
             let radius = rect.width * 0.08
             var path = Path()
-            for (corner, dx, dy) in [(CGPoint(x: rect.minX, y: rect.minY), 1.0, 1.0),
-                                     (CGPoint(x: rect.maxX, y: rect.minY), -1.0, 1.0),
-                                     (CGPoint(x: rect.maxX, y: rect.maxY), -1.0, -1.0),
-                                     (CGPoint(x: rect.minX, y: rect.maxY), 1.0, -1.0)]
-            {
+            let corners: [(CGPoint, CGFloat, CGFloat)] = [
+                (CGPoint(x: rect.minX, y: rect.minY), 1, 1),
+                (CGPoint(x: rect.maxX, y: rect.minY), -1, 1),
+                (CGPoint(x: rect.maxX, y: rect.maxY), -1, -1),
+                (CGPoint(x: rect.minX, y: rect.maxY), 1, -1),
+            ]
+            for (corner, dx, dy) in corners {
                 path.move(to: CGPoint(x: corner.x, y: corner.y + dy * arm))
                 path.addLine(to: CGPoint(x: corner.x, y: corner.y + dy * radius))
                 path.addQuadCurve(to: CGPoint(x: corner.x + dx * radius, y: corner.y), control: corner)
