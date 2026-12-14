@@ -222,6 +222,37 @@ const shown = (await frame.inputValue("#account")).trim();
 console.log("deposit screen:", title, "|", shown);
 check(title === "Fund the account first" && shown === zeroU, "the deposit screen is wrong");
 await shot(page, "loop-dapp-fund-first");
+
+// The address copies from near-connect's sandbox, which has no Clipboard API: pasting it back in
+// the dapp's page shows what the clipboard holds. A browser that refuses both ways gets told what
+// to press, with the address selected.
+await frame.click("#copy");
+await frame.waitForFunction(() => document.getElementById("copy").textContent === "Copied", null, { timeout: 5000 });
+check((await frame.textContent("#note")) === "", "a copied address still shows a note");
+const scratch = await page.evaluateHandle(() => document.body.appendChild(document.createElement("textarea")));
+await scratch.evaluate((field) => field.focus());
+await page.keyboard.press("ControlOrMeta+V");
+const clipboard = await scratch.evaluate((field) => {
+    field.remove();
+    return field.value;
+});
+console.log("clipboard:", clipboard);
+check(clipboard === zeroU, "the clipboard does not hold the address");
+await frame.evaluate(() => {
+    document.execCommand = () => false;
+    navigator.clipboard.writeText = () => Promise.reject(new Error("blocked"));
+});
+await frame.click("#copy");
+await frame.waitForFunction(() => document.getElementById("note").textContent !== "", null, { timeout: 5000 });
+console.log("copy refused:", await frame.textContent("#note"));
+check((await frame.textContent("#copy")) === "Copy the address", "the button claims a refused copy worked");
+check(
+    /Press (⌘C|Ctrl\+C) to copy the address/.test(await frame.textContent("#note")),
+    "no way to copy by hand is given",
+);
+const selected = await frame.$eval("#account", (field) => field.value.slice(field.selectionStart, field.selectionEnd));
+check(selected === zeroU, "the address is not selected for copying by hand");
+await shot(page, "loop-dapp-copy-refused");
 await frame.click("#cancel");
 await page.waitForFunction(() => /^Error:/.test(document.getElementById("log").textContent), null, { timeout: 10000 });
 const log = (await page.textContent("#log")).trim();
