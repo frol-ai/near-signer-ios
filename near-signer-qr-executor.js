@@ -12555,23 +12555,39 @@ function fountainIndexes(sessionId, sequence, fragmentCount) {
     // Even blocks of K frames carry the fragments in order, so every fragment passes by within 2K
     // frames whenever the phone starts watching; odd blocks mix them to fill in what was missed.
     if (Math.floor(sequence / fragmentCount) % 2 === 0) return [sequence % fragmentCount];
-    let x = ((sessionId >>> 0) ^ Math.imul(sequence, 0x9e3779b9)) >>> 0;
-    if (x === 0) x = 0x9e3779b9;
-    const next = () => {
-        x ^= x << 13;
-        x ^= x >>> 17;
-        x ^= x << 5;
-        x >>>= 0;
-        return x;
-    };
-    const u = next();
-    const degree = Math.min(Math.floor((2 ** 32 - 1) / (2 ** 32 - u)) + 1, fragmentCount);
+    const next = fountainGenerator(sessionId, sequence);
+    const degree = solitonDegree(next(), fragmentCount);
     const indexes = Array.from({ length: fragmentCount }, (_, i) => i);
     for (let i = 0; i < degree; i++) {
         const j = i + (next() % (fragmentCount - i));
         [indexes[i], indexes[j]] = [indexes[j], indexes[i]];
     }
     return indexes.slice(0, degree);
+}
+
+/// How many fragments frame `sequence` mixes, from the generator's first draw only: cheap even
+/// when the frame mixes thousands.
+function fountainDegree(sessionId, sequence, fragmentCount) {
+    if (Math.floor(sequence / fragmentCount) % 2 === 0) return 1;
+    return solitonDegree(fountainGenerator(sessionId, sequence)(), fragmentCount);
+}
+
+/// xorshift32, seeded so that both sides derive the same sequence.
+function fountainGenerator(sessionId, sequence) {
+    let x = ((sessionId >>> 0) ^ Math.imul(sequence, 0x9e3779b9)) >>> 0;
+    if (x === 0) x = 0x9e3779b9;
+    return () => {
+        x ^= x << 13;
+        x ^= x >>> 17;
+        x ^= x << 5;
+        x >>>= 0;
+        return x;
+    };
+}
+
+/// Ideal soliton distribution: half the mixed frames combine 2 fragments, a sixth 3, and so on.
+function solitonDegree(u, fragmentCount) {
+    return Math.min(Math.floor((2 ** 32 - 1) / (2 ** 32 - u)) + 1, fragmentCount);
 }
 
 function xorInto(target, source) {
@@ -12666,6 +12682,18 @@ function parseFrame(text, prefix = FRAME_PREFIX) {
     return frame;
 }
 
+/// Unknown fragment indexes the kept mixed frames may hold in all, per fragment of the message,
+/// as in the phone's receiver: without a budget a hostile screen could declare 65 535 one-byte
+/// fragments and show frames mixing tens of thousands of them. An honest transfer stays far below
+/// it (frames mix about ln K fragments on average).
+const HELD_INDEXES_PER_FRAGMENT = 16;
+
+/// A mixed frame of more fragments than this is skipped before they are chosen, as in the phone's
+/// receiver: choosing them walks all the fragments, at every read of a code a hostile screen can
+/// hold still. Under the ideal soliton about 0.1% of mixed frames mix more, and they almost never
+/// peel.
+const MAX_MIXED_DEGREE = 1024;
+
 /// Collects frames and recovers the message by peeling: a mixed frame whose other fragments are
 /// known yields the missing one, which may in turn resolve earlier mixed frames. `prefix` picks
 /// the frames it reads: requests (`NS1:`, the default) or the phone's answers (`NSR1:`).
@@ -12712,6 +12740,9 @@ class Receiver {
             return { kind: "invalid", reason: "header" };
         }
         if (session.seen.has(frame.sequence)) return { kind: "duplicate", ...this.progress };
+        if (fountainDegree(session.sessionId, frame.sequence, session.fragmentCount) > MAX_MIXED_DEGREE) {
+            return { kind: "duplicate", ...this.progress };
+        }
         session.seen.add(frame.sequence);
         this.add(fountainIndexes(session.sessionId, frame.sequence, session.fragmentCount), frame.data);
         if (session.known.size < session.fragmentCount) return { kind: "progress", ...this.progress };
@@ -12729,6 +12760,8 @@ class Receiver {
         }
         session.complete = true;
         session.message = message;
+        session.mixed = [];
+        session.held = 0;
         return { kind: "complete", message };
     }
 
@@ -12753,6 +12786,7 @@ class Receiver {
             fragmentCount: frame.fragmentCount,
             known: new Map(),
             mixed: [],
+            held: 0, // unknown fragment indexes across `mixed`
             seen: new Set(),
             complete: false,
             message: null,
@@ -12770,7 +12804,18 @@ class Receiver {
         }
         if (part.indexes.size === 0) return;
         if (part.indexes.size > 1) {
+            // Bounded: a hostile or very long stream can't grow memory without end. The oldest
+            // frames go first, to keep at most 4096 frames and the budget of unknown indexes.
+            const cap = Math.max(16, Math.min(4 * session.fragmentCount, 4096));
+            const budget = HELD_INDEXES_PER_FRAGMENT * session.fragmentCount;
+            while (
+                session.mixed.length > 0 &&
+                (session.mixed.length >= cap || session.held + part.indexes.size > budget)
+            ) {
+                session.held -= session.mixed.shift().indexes.size;
+            }
             session.mixed.push(part);
+            session.held += part.indexes.size;
             return;
         }
         const solved = [[part.indexes.values().next().value, part.data]];
@@ -12782,7 +12827,9 @@ class Receiver {
                 if (!other.indexes.has(index)) return true;
                 xorInto(other.data, fragment);
                 other.indexes.delete(index);
+                session.held -= 1;
                 if (other.indexes.size === 1) {
+                    session.held -= 1;
                     solved.push([other.indexes.values().next().value, other.data]);
                     return false;
                 }
@@ -12967,6 +13014,7 @@ const STATUS_MESSAGES = {
     0xb00d: "the transaction's key is not the phone's key at that path",
     0x5515: "no key on the phone",
     0x6a80: "invalid data",
+    0x6d00: "the phone doesn't know this request",
     0x6601: "the phone is busy with another request",
 };
 
@@ -13299,7 +13347,9 @@ class Writer {
         return this;
     }
 
+    /// A missing string throws: TextEncoder would quietly encode `undefined` as "".
     string(value) {
+        if (typeof value !== "string") throw new TypeError(`expected a string, got ${typeof value}`);
         return this.bytes(new TextEncoder().encode(value));
     }
 
@@ -13313,8 +13363,18 @@ class Writer {
     }
 }
 
+/// Bytes given as bytes (a typed array, a DataView or an ArrayBuffer), or null.
+function asBytes(value) {
+    if (value instanceof Uint8Array) return value;
+    if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    if (value instanceof ArrayBuffer) return new Uint8Array(value);
+    return null;
+}
+
+/// A function call's arguments: bytes as they are, base64 text decoded, any other object as JSON.
 function argsBytes(args) {
-    if (args instanceof Uint8Array) return args;
+    const bytes = asBytes(args);
+    if (bytes) return bytes;
     if (typeof args === "string") return Uint8Array.from(atob(args), (c) => c.charCodeAt(0));
     if (args && typeof args === "object") return new TextEncoder().encode(JSON.stringify(args));
     return new Uint8Array(0);
@@ -13327,8 +13387,12 @@ function actionBytes(action) {
     switch (action.type) {
         case "CreateAccount":
             return w.u8(0).build();
-        case "DeployContract":
-            return w.u8(1).bytes(argsBytes(p.code)).build();
+        case "DeployContract": {
+            // Contract code is bytes: anything else would deploy its JSON, or nothing.
+            const code = asBytes(p.code);
+            if (!code) throw new Error("DeployContract needs the contract code as bytes");
+            return w.u8(1).bytes(code).build();
+        }
         case "FunctionCall":
             return w
                 .u8(2)
@@ -13345,8 +13409,12 @@ function actionBytes(action) {
             w.u8(5)
                 .raw(publicKeyBytes(p.publicKey))
                 .u64(p.accessKey?.nonce ?? 0n);
+            // The permission is never assumed: a missing one is refused, not made a full-access key.
             const permission = p.accessKey?.permission;
-            if (permission === "FullAccess" || permission === undefined) return w.u8(1).build();
+            if (permission === "FullAccess") return w.u8(1).build();
+            if (!permission || typeof permission !== "object" || typeof permission.receiverId !== "string") {
+                throw new Error('AddKey needs a permission: "FullAccess" or { receiverId, methodNames, allowance }');
+            }
             w.u8(0);
             if (permission.allowance === undefined || permission.allowance === null) {
                 w.u8(0);
@@ -13409,13 +13477,26 @@ function buildDelegateAction({ senderId, receiverId, actions, nonce, maxBlockHei
         .build();
 }
 
-/// borsh(Payload) of NEP-413, what `sign-message` (APDU `80 07`) signs. `nonce` is 32 bytes.
+/// The 32-byte NEP-413 nonce an app passed (a typed array, an ArrayBuffer, or a plain array of
+/// bytes, which is how a Uint8Array survives JSON), or an error: a missing nonce is never zeros.
+function nep413Nonce(value) {
+    let bytes = asBytes(value);
+    if (!bytes && Array.isArray(value) && value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+        bytes = Uint8Array.from(value);
+    }
+    if (!bytes || bytes.length !== 32) throw new Error("The app's message has no 32-byte nonce (NEP-413).");
+    return bytes;
+}
+
+/// borsh(Payload) of NEP-413, what `sign-message` (APDU `80 07`) signs. `nonce` is 32 bytes, and
+/// the message and recipient are required (an empty recipient would bind the signature to none).
 function nep413Payload({ message, recipient, nonce, callbackUrl }) {
     if (!(nonce instanceof Uint8Array) || nonce.length !== 32) throw new Error("NEP-413 nonce must be 32 bytes");
-    const w = new Writer()
-        .string(message)
-        .raw(nonce)
-        .string(recipient ?? "");
+    if (typeof message !== "string") throw new Error("The app's message is missing (NEP-413).");
+    if (typeof recipient !== "string" || recipient === "") {
+        throw new Error("The app's message names no recipient (NEP-413).");
+    }
+    const w = new Writer().string(message).raw(nonce).string(recipient);
     if (callbackUrl) {
         w.u8(1).string(callbackUrl);
     } else {
@@ -13693,12 +13774,13 @@ function codeDetector() {
 
 /// jsQR over the pixels of `source`, scaled to at most `side` pixels on the long side, one size
 /// after another until a code reads. A 12-megapixel photo takes seconds at full size and reads as
-/// well around 1 000; a code small in the frame wants more; a video frame gets one quick pass.
+/// well around 1 000; a code small in the frame wants more; a video frame gets one pass, at the size
+/// `openCamera` asks for: the squares of a long answer's codes are too small at half of it.
 function decodeWithJsQR(source, { thorough = false } = {}) {
     const width = source.videoWidth ?? source.naturalWidth ?? source.width;
     const height = source.videoHeight ?? source.naturalHeight ?? source.height;
     if (!width || !height) return [];
-    const sides = thorough ? [1000, 1600, 640] : [640];
+    const sides = thorough ? [1000, 1600, 640] : [1280];
     const scales = [...new Set(sides.map((side) => Math.min(1, side / Math.max(width, height))))];
     const canvas = document.createElement("canvas");
     const context = canvas.getContext("2d", { willReadFrequently: true });
@@ -13736,17 +13818,27 @@ async function codesInPhoto(file) {
     }
 }
 
+/// Asked of every camera. Left alone, browsers give 640 × 480, where a quantum-safe answer's codes
+/// often don't read. "ideal" never fails: a camera without the size gives its nearest.
+const CAMERA_SIZE = { width: { ideal: 1280 }, height: { ideal: 720 } };
+
 /// Opens the camera: the one facing away on a phone or tablet (the NEAR Signer phone is held in
-/// front of it), the one facing the user on a computer (the phone is held up to the screen). The
-/// error's message is for the screen: no camera, permission refused, or a host that gives the page
-/// no camera, as near-connect's sandbox does; a photo or typing is the way then.
-async function openCamera() {
+/// front of it), the one facing the user on a computer (the phone is held up to the screen), or the
+/// one with `deviceId`. The error's message is for the screen: no camera, permission refused, or a
+/// host that gives the page no camera, as near-connect's sandbox does; a photo or typing is the way
+/// then.
+async function openCamera(deviceId) {
     if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error("This browser gives the page no camera. Read a photo of the code, or type it.");
     }
     try {
         return await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: isTouchDevice() ? "environment" : "user" },
+            video: {
+                ...(deviceId
+                    ? { deviceId: { exact: deviceId } }
+                    : { facingMode: isTouchDevice() ? "environment" : "user" }),
+                ...CAMERA_SIZE,
+            },
         });
     } catch (error) {
         const why =
@@ -13759,10 +13851,10 @@ async function openCamera() {
     }
 }
 
-/// Reads the codes in a playing video every `every` ms, calling `onCodes(texts, codes)` with each
-/// non-empty batch (the texts, and the codes with their corners), until the returned function is
-/// called.
-function scanVideo(video, onCodes, every = 150) {
+/// Reads the codes in a playing video, resting `every` ms between looks (short: a loop's codes change
+/// several times a second), and calls `onCodes(texts, codes)` with each non-empty batch (the texts, and
+/// the codes with their corners), until the returned function is called.
+function scanVideo(video, onCodes, every = 30) {
     let stopped = false;
     (async () => {
         const detect = await codeDetector();
@@ -14160,7 +14252,7 @@ async function bleRequest(link, { kind, path, keyType = "ed25519", payload = new
 //     "name": "NEAR Signer",
 //     "icon": "https://<your host>/icon.png",
 //     "description": "An iPhone as a hardware wallet, through QR codes or Bluetooth: no USB.",
-//     "website": "https://github.com/Near-One/near-signer",
+//     "website": "https://github.com/near/near-signer-ios",
 //     "version": "1.0.0",
 //     "executor": "https://<your host>/near-signer-qr-executor.js",
 //     "type": "sandbox",
@@ -14196,6 +14288,13 @@ const STORAGE_KEY_TYPE = "near-signer-qr:keyType";
 /// "camera" or "bluetooth": the way the last request went, which the next one starts with.
 const STORAGE_TRANSPORT = "near-signer-qr:transport";
 const DEFAULT_PATH = "44'/397'/0'/0'/1'";
+/// Account N on the phone is the key at this path, in either tree.
+const accountPath = (number) => `44'/397'/0'/0'/${number}'`;
+/// N of an Account N path, null for any other path (or one that can't be read).
+function accountNumber(path) {
+    const match = /^(?:m\/)?44['hH]\/397['hH]\/0['hH]\/0['hH]\/([1-9]\d{0,9})['hH]$/.exec(path.trim());
+    return match && Number(match[1]) < 2 ** 31 ? Number(match[1]) : null;
+}
 /// A new connection's account type: quantum-safe, the recommended one.
 const DEFAULT_KEY_TYPE = "ml-dsa-65";
 const RPC_URLS = { mainnet: "https://free.rpc.fastnear.com", testnet: "https://test.rpc.fastnear.com" };
@@ -14320,6 +14419,14 @@ const STYLE = `<style>
   .choice-text { flex: 1; min-width: 0; }
   .account-choice .account-name { display: block; font-size: 13.5px; line-height: 1.35; }
   .account-choice:has(input:checked) { background: rgba(52, 199, 150, 0.08); }
+  .number-row { display: flex; align-items: center; gap: 12px; margin-top: 12px; padding: 10px 14px; background: var(--card); border-radius: 14px; }
+  .number-row > label { flex: 1; min-width: 0; font-weight: 600; }
+  .number-row .choice-line { font-weight: 400; }
+  .stepper { display: flex; align-items: center; gap: 4px; flex: none; }
+  .stepper button { width: 36px; height: 36px; padding: 0; border: 0; border-radius: 50%; background: var(--card-2); color: var(--text); font: inherit; font-size: 20px; line-height: 1; cursor: pointer; }
+  .stepper button:disabled { opacity: 0.4; cursor: default; }
+  .stepper button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .stepper input { width: 64px; padding: 6px 4px; text-align: center; font-weight: 600; background: none; }
   #list { max-height: 228px; overflow-y: auto; }
   .choice-title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-weight: 600; }
   .choice-line { display: block; margin-top: 2px; color: var(--muted); font-size: 13px; line-height: 1.4; }
@@ -14487,14 +14594,16 @@ async function sha256(bytes) {
     return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
 }
 
-/// Checks the phone's signature when the browser can. A browser without Ed25519 in WebCrypto
-/// trusts the phone, as the network will check anyway.
+/// Checks the phone's signature before it is used. A browser without Ed25519 in WebCrypto can't
+/// check it, so nothing is signed there: the signature is never passed on unchecked.
 async function verifySignature(publicKey, digest, signature) {
     let key;
     try {
         key = await crypto.subtle.importKey("raw", publicKey, { name: "Ed25519" }, false, ["verify"]);
     } catch {
-        return;
+        throw new Error(
+            "This browser can't check the phone's signature (it has no Ed25519). Use a current Chrome, Edge, Firefox or Safari.",
+        );
     }
     if (!(await crypto.subtle.verify("Ed25519", key, signature, digest))) {
         throw new Error("The phone's signature does not verify against the account's key.");
@@ -15365,8 +15474,10 @@ const ACCOUNT_TYPES = [
 ];
 
 /// The connect screen: the account type, one card per type with a line under its name (real radio
-/// inputs, so the arrow keys move the choice), and the derivation path for people who need another
-/// key, the same path for either type. Resolves with `{ path, keyType }`, both stored.
+/// inputs, so the arrow keys move the choice), and the account's number on the phone. The number
+/// writes the derivation path, the same for either type, which people who need a key outside the
+/// numbered accounts edit under Advanced; the number is then empty ("Custom"). Resolves with
+/// `{ path, keyType }`, both stored.
 async function promptForConnection(currentPath, currentKeyType) {
     await window.selector.ui.showIframe();
     return new Promise((resolve, reject) => {
@@ -15384,22 +15495,60 @@ async function promptForConnection(currentPath, currentKeyType) {
         const $ = showScreen(`
             ${topbar()}
             ${header("Connect your phone", "Your phone keeps the keys. Choose the kind of account, then your phone shares its address with this site.")}
-            <p class="field-label" id="type-label">Which account?</p>
+            <p class="field-label" id="type-label">Kind of account</p>
             <div class="choices" role="radiogroup" aria-labelledby="type-label">
                 ${ACCOUNT_TYPES.map(choice).join("")}
             </div>
-            <details${currentPath !== DEFAULT_PATH ? " open" : ""}>
+            <div class="number-row">
+                <label for="number">Account number<span class="choice-line">3 for Account 3 on your phone</span></label>
+                <div class="stepper">
+                    <button id="number-down" type="button" aria-label="Previous account">\u2212</button>
+                    <input id="number" inputmode="numeric" autocomplete="off" placeholder="Custom" value="${accountNumber(currentPath) ?? ""}">
+                    <button id="number-up" type="button" aria-label="Next account">+</button>
+                </div>
+            </div>
+            <details${accountNumber(currentPath) === null ? " open" : ""}>
                 <summary>Advanced</summary>
                 <label class="field-label" for="path">Derivation path</label>
                 <input id="path" value="${escapeHtml(currentPath)}" autocomplete="off" spellcheck="false">
-                <p class="muted" style="margin:6px 0 0">Which of the phone's keys to use. Keep the default unless you know you need another.</p>
+                <p class="muted" style="margin:6px 0 0">Set by the account number. Change it only for a key at a custom path.</p>
             </details>
             <p class="error" id="error" aria-live="polite"></p>
             <div class="spacer"></div>
             <button class="btn" id="next" type="button">Continue</button>
         `);
+        const showSteps = () => {
+            $("number-down").disabled = accountNumber($("path").value) === 1;
+        };
+        const setNumber = (number) => {
+            $("number").value = number;
+            $("path").value = accountPath(number);
+            showSteps();
+        };
+        // From a custom path either button goes to Account 1.
+        $("number-down").addEventListener("click", () =>
+            setNumber(Math.max(1, (accountNumber($("path").value) ?? 2) - 1)),
+        );
+        $("number-up").addEventListener("click", () =>
+            setNumber(Math.min(2 ** 31 - 1, (accountNumber($("path").value) ?? 0) + 1)),
+        );
+        // What is typed goes into the path as it is: Continue refuses one that is no number.
+        $("number").addEventListener("input", () => {
+            $("path").value = accountPath($("number").value.trim());
+            showSteps();
+        });
+        $("path").addEventListener("input", () => {
+            $("number").value = accountNumber($("path").value) ?? "";
+            showSteps();
+        });
+        showSteps();
         $("next").addEventListener("click", () => {
             try {
+                // The number field, unless it is empty because the path is a custom one.
+                const standard = accountPath($("number").value.trim());
+                if ($("path").value === standard && accountNumber(standard) === null) {
+                    throw new Error("Enter the account's number from your phone, such as 1.");
+                }
                 pathBytes($("path").value);
                 $("error").textContent = "";
                 const keyType = document.querySelector('input[name="account-type"]:checked')?.value ?? DEFAULT_KEY_TYPE;
@@ -15517,6 +15666,32 @@ async function promptForAccount(network, publicKey, ownAccountId, named, lookedU
     });
 }
 
+/// Copies a text field's whole text, from a click; false when the browser refuses. near-connect's
+/// sandbox has no Clipboard API (its permission is the manifest's to give, and the iframe's origin
+/// is opaque), but the older copy command works there.
+async function copyFrom(field) {
+    field.focus();
+    field.select();
+    try {
+        if (document.execCommand("copy")) return true;
+    } catch {
+        // Not in this browser: the Clipboard API, then.
+    }
+    try {
+        await navigator.clipboard.writeText(field.value);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/// What to do when the copy button can't: the address is already selected.
+function copyByHand() {
+    if (isTouchDevice()) return "Touch and hold the address, then tap Copy.";
+    const keys = /Mac/.test(navigator.platform) ? "⌘C" : "Ctrl+C";
+    return `Your browser blocked the button. Press ${keys} to copy the address.`;
+}
+
 /// A universal account that does not exist yet: its first deposit creates it. The id is there to
 /// copy; "Check again" resolves once the person says the deposit was sent (the caller looks the
 /// account up again), Cancel rejects with the explanation.
@@ -15533,19 +15708,21 @@ async function promptForDeposit(network, accountId) {
             </ol>
             <textarea id="account" class="copyable" rows="2" readonly aria-label="The account's address" style="margin-top:14px">${escapeHtml(accountId)}</textarea>
             <button class="btn quiet" id="copy" type="button">Copy the address</button>
-            <p class="error" id="error" aria-live="polite"></p>
+            <p class="progress" id="note" aria-live="polite"></p>
             <div class="spacer"></div>
             <button class="btn" id="check" type="button">I've sent it</button>
         `);
+        let copied = null;
         $("copy").addEventListener("click", async () => {
-            $("account").select();
-            try {
-                await navigator.clipboard.writeText(accountId);
-                $("copy").textContent = "Copied";
-            } catch {
-                // No clipboard in this sandbox: the id is selected, for the keyboard.
-                $("error").textContent = "The id is selected: copy it with the keyboard.";
-            }
+            const done = await copyFrom($("account"));
+            $("note").textContent = done ? "" : copyByHand();
+            $("copy").textContent = done ? "Copied" : "Copy the address";
+            clearTimeout(copied);
+            if (!done) return;
+            copied = setTimeout(() => {
+                const button = $("copy");
+                if (button) button.textContent = "Copy the address";
+            }, 2000);
         });
         $("check").addEventListener("click", () => resolve());
         $("cancel").addEventListener("click", () =>
@@ -15759,15 +15936,12 @@ class NearSignerQRWallet {
     }
 
     async signInAndSignMessage(params) {
+        // A message the phone could not sign is refused before the phone is asked for its key.
+        const { message, recipient, nonce } = params.messageParams ?? {};
+        const payload = nep413Payload({ message, recipient, nonce: nep413Nonce(nonce) });
         try {
             return await inFlow(params?.addFunctionCallKey ? 8 : 6, async () => {
                 const { accounts, path } = await this.connect(params);
-                const { message, recipient, nonce } = params.messageParams;
-                const payload = nep413Payload({
-                    message,
-                    recipient: recipient || "",
-                    nonce: nonce || new Uint8Array(32),
-                });
                 const signature = await this.signBytes(
                     "nep413",
                     payload,
@@ -15775,7 +15949,7 @@ class NearSignerQRWallet {
                     accounts[0].publicKey,
                     "Sign in",
                     "The app's sign-in message, for",
-                    recipient || "the app",
+                    recipient,
                 );
                 await showSuccess("Signed in", accounts[0].accountId);
                 return accounts.map((account) => ({
@@ -15932,8 +16106,8 @@ class NearSignerQRWallet {
         const path = await this.getDerivationPath();
         const payload = nep413Payload({
             message: params.message,
-            recipient: params.recipient || "",
-            nonce: params.nonce || new Uint8Array(32),
+            recipient: params.recipient,
+            nonce: nep413Nonce(params.nonce),
             callbackUrl: params.callbackUrl,
         });
         try {
@@ -15945,7 +16119,7 @@ class NearSignerQRWallet {
                     account.publicKey,
                     "Sign the message",
                     "For",
-                    params.recipient || "the app",
+                    params.recipient,
                 );
                 await showSuccess("Signed", `The app has your signature as ${account.accountId}.`);
                 return {
