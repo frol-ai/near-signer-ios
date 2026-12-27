@@ -138,16 +138,18 @@ iOS/NearSigner/               SwiftUI app: Secure Enclave key vault, CoreBluetoo
 host/python/                  near-signer-host CLI (stdlib only; `bleak` for Bluetooth; SHA3-256 for
                               ML-DSA-65 key handles and universal account ids) + e2e tests
 host/compat/                  runs near-connect's real Ledger executor against the simulator
-host/optical/                 camera transfer for computers: codec, terminal CLI, browser demo,
-                              near-connect executor (built into one file by scripts/), SHA3-256
-                              for ML-DSA-65 key handles and universal account ids
-host/rust/near-signer-qr/     the same for Rust tools (near-cli-rs): crate + `near-signer-qr` binary
 scripts/                      test-all.sh, format.sh, fixture regeneration, token icon renderer,
                               the app icon as shown inside the app (render-app-mark.sh, from
                               iOS/NearSigner/AppIcon.icon, an Icon Composer file)
-.github/                      CI, crate release and Claude review workflows, Dependabot settings,
-                              CODEOWNERS (release-plz.toml configures the crate release)
+.github/                      CI and Claude review workflows, Dependabot settings, CODEOWNERS
 ```
+
+The computer side of the camera transfer is in two repositories of its own:
+
+- [near-connect-near-signer](https://github.com/near/near-connect-near-signer): JavaScript. The
+  near-connect executor and its camera page, a browser page and a terminal command.
+- [near-signer-connector-rs](https://github.com/near/near-signer-connector-rs): Rust. The
+  `near-signer-qr` crate, which near-cli-rs uses, and a command of the same name.
 
 ## Protocol
 
@@ -233,7 +235,8 @@ the user types. The camera only takes pictures in, so nothing on the phone can b
 computer; everything in the codes (the request, the signature) is public data anyway.
 
 The codes are ordinary QR codes in alphanumeric mode, so any QR library produces and reads them,
-and `near-signer-sim optical` and `host/optical/` implement both ends. All integers are big-endian.
+and `near-signer-sim optical` and [near-connect-near-signer](https://github.com/near/near-connect-near-signer)
+implement both ends. All integers are big-endian.
 
 **Request frames.** Each code holds the text `NS1:` followed by the [base45](https://www.rfc-editor.org/rfc/rfc9285)
 encoding of a frame:
@@ -667,65 +670,21 @@ ML-DSA-65 signature comes back as `ml-dsa-65:…` with `verified: false` and a n
 standard library has no ML-DSA; ed25519 signatures are verified as before. A key of the other type
 than the one asked for is refused.
 
-The camera transfer has the same split. `host/optical/` holds the computer's side in plain
-JavaScript with no npm dependencies: `optical.mjs` (the codec), `near-signer-qr.mjs` (a terminal
-CLI that animates the codes with block characters and takes the typed answer; `--frames-out`
-prints the frames for tests), `index.html` (a browser demo that also reads the phone's answer
-with the computer's camera or from a photo) and the near-connect executor, bundled into
-`near-signer-qr-executor.js` by `scripts/build-optical-executor.mjs` together with
-`near-signer-qr-camera.html`, the camera page (CI rebuilds both and fails if the committed files
-differ). near-connect runs the executor in a sandboxed iframe whose opaque origin gets no camera
-from the browser, so the executor opens the camera page in a window of its own, through
-near-connect's `window.selector.open` (the manifest's `allowsOpen`), and near-connect relays the
-answer the page reads back into the executor; on a phone or tablet the executor takes a photo in
-place instead, through the file chooser, which needs no permission. The browser reads the answer
-code with its `BarcodeDetector` where that knows QR codes (Chrome, Edge, Android) and with the
-vendored jsQR elsewhere (Safari, Firefox), at several contrasts, since a webcam washes out a bright
-screen. A quantum-safe key's answer is a loop of `NSR1:`
-frames: the camera page and the browser demo collect them (the status counts, "Reading the
-answer: 2 of 12") and hand over the whole answer once; a photo holds one frame at best and is
-turned down (use the camera, or paste the text). The terminal CLI prints `ml-dsa-65:` keys with
-their `accountId` (the universal account), takes the pasted answer or a loop's frame texts line by
-line, and reports `verified: false` with a note for an ML-DSA-65 signature (Node's crypto has no
-ML-DSA); `signedTransaction` carries the signature with its key type. It takes `--key-type
-ml-dsa-65` (default ed25519) for `pubkey`, `sign-tx`, `sign-message` and `sign-delegate`; `sign-tx`
-and `sign-delegate` default to the type of the key the payload names and refuse a `--key-type` that
-contradicts it, and `verify` checks the answer is of the type asked for.
-In `host/optical`, `npm test` runs its unit tests, `npm run lint`
-ESLint and `npm run build` the bundle (the package has dev dependencies only), and
-`scripts/make-deploy-tx.mjs` writes the 300 KB deployment the suite sends compressed.
-`host/optical/browser-test/` drives the page, the test dapp and the executor in a headless
-Chromium with Playwright, reading the codes back from the canvas, letting `near-signer-sim`
-answer as the phone and returning its answer typed, through the camera page (a fake camera stream)
-and as a photo through the file chooser, and over Bluetooth through a fake `navigator.bluetooth`
-that relays to `near-signer-sim --ble-packets` (`test-dapp-ble.mjs`); it needs a browser, so it isn't in CI (how to run it is in
-its `lib.mjs`). `test-answer-loop.mjs` reads a quantum-safe key's loop of answer codes through
-the demo page's camera and the executor's camera page; `test-dapp-pq.mjs`
-takes the simulator's quantum-safe account through the dapp on testnet (its universal account,
-the first deposit from `thi3.testnet`, the activation and a transfer). `host/rust/near-signer-qr/` is the third implementation, a Rust crate for near-cli-rs and
-other Rust tools (published on crates.io as `near-signer-qr`), with a `near-signer-qr` binary that takes the same commands and options
-(`cargo run --manifest-path host/rust/near-signer-qr/Cargo.toml -- sign-tx --tx <base64>`); its
-frames are identical to the JavaScript sender's (for uncompressed payloads: the two DEFLATE
-implementations may pack the same bytes differently), and `cargo test` in the crate runs its unit
-tests. The crate types answers by length (`Response::result_kind`, `public_key_bytes`,
-`signature_bytes`), collects `NSR1:` answer frames (`Receiver::with_prefix`), derives ML-DSA-65
-handles and universal account ids (`ml_dsa_65_handle`, `key_only_state_init`,
-`universal_account_id`, `account_id`) and verifies both signature types (`verify_signature`, with
-the `ml-dsa` crate); `tests/ml-dsa-65-vector.json` holds a key, transaction and signature made
-with near-api-js 7.3.1. A request names the phrase's tree with `Request::key_type`
-(`with_key_type(KeyType::MlDsa65)` sets bit `0x40` of the instruction byte: `44` asks for the
-ML-DSA-65 public key, `C2` is a compressed ML-DSA-65 transaction). The binary takes `--key-type
-ml-dsa-65` for `pubkey` and the `sign-*` commands, and `sign-tx` and `sign-delegate` default to the
-type of the key the payload names. `cargo test` also checks NEP-645 1.0.1's secret-key example and
-NEP-649's vectors with the `ml-dsa` crate's `KeyGen_internal`. `near-signer-sim optical` is the phone's side without a camera, so the
-two ends can be tested together:
+The camera transfer has the same split: `near-signer-sim optical` is the phone's side without a
+camera, and the computer's side is in near-connect-near-signer (JavaScript) and
+near-signer-connector-rs (Rust). With a checkout of the first next to this one, the two ends can be
+tested together:
 
 ```bash
-node host/optical/near-signer-qr.mjs sign-tx --tx <base64> --frames-out 400 --loss 0.3 --shuffle --session-id 0badcafe \
+node ../near-connect-near-signer/near-signer-qr.mjs sign-tx --tx <base64> --frames-out 400 --loss 0.3 --shuffle --session-id 0badcafe \
     | swift run near-signer-sim optical --auto-approve        # prints the response code
-node host/optical/near-signer-qr.mjs verify --response <code> --session-id 0badcafe --tx <base64>
-node host/optical/near-signer-qr.mjs sign-tx --tx <base64>     # for real: shows the codes, asks for the answer
+node ../near-connect-near-signer/near-signer-qr.mjs verify --response <code> --session-id 0badcafe --tx <base64>
 ```
+
+Each repository's whole test against the simulator is one script, which CI also runs on every change
+here: `scripts/test-sim.sh` in near-connect-near-signer (the camera transfer and the executor's
+Bluetooth transport) and `scripts/test-interop.sh` in near-signer-connector-rs (which also checks that
+the JavaScript and Rust codes are identical). `NEAR_SIGNER_SIM` tells them where the simulator is.
 
 ### 2. In Xcode with the iOS Simulator
 
@@ -811,95 +770,27 @@ python3 host/python/near_signer_host.py --ble sign-tx "<base64 printed by near-c
 near transaction send-signed-transaction '<signed base64>' network-config testnet send
 ```
 
-**Without Bluetooth (camera)**, with the same offline-prepared transaction:
+**Without Bluetooth (camera)**, with the same offline-prepared transaction and
+[near-signer-connector-rs](https://github.com/near/near-signer-connector-rs)'s command:
 
 ```bash
-node host/optical/near-signer-qr.mjs sign-tx --tx "<base64 printed by near-cli-rs>"
+cargo install near-signer-qr
+near-signer-qr sign-tx --tx "<base64 printed by near-cli-rs>"
 ```
 
-The terminal shows a request that fits one code as one still code, and a larger one as a loop of
-codes, as many side by side as the window is wide (never more than there are pieces). The window's
-height sets the speed: each code holds what fits above the prompt, from 50 bytes in 26 rows to
-1 200 bytes in 68, at 20 frames a second, so a 46-row window moves up to 16 KB/s with two codes
-side by side and a zoomed-out 68-row window up to 24 KB/s with one (48 KB/s with two, which
-takes 244 columns). Contract code travels compressed (two to three times smaller). A transaction
-is one code; a 300 KB contract is 100–150 KB on the wire, 8–10 s in a 46-row window and 3–6 s
-zoomed out (⌘-), when the phone keeps up. `NEAR_SIGNER_QR_FPS` (1–30) sets another rate, for a
-terminal or a phone that can't keep up, or to try a faster one. The
-codes follow the window: a resize or a font change while they are up re-lays them out, and a change
-of height re-cuts the request (the phone starts over). The browser page and the near-connect
-executor pick the bytes per code from the width they have, about 4 pixels a module, keep a small
-request's code small, and the executor follows its width too: near-connect's window gives it 500
-bytes a code, up to 10 KB/s, with the recipient and the buttons still in sight around the code. On the phone, tap **Scan Code** on the
-home screen and point the camera at them; the request appears, review it and tap **Approve**. The phone then
-shows one QR code with the signature: hold it up to the computer's camera if the tool offers one,
-or type or paste the letters shown under it at the prompt below the codes (case and spaces don't
-matter). A phone that isn't in Airplane Mode can also **Copy code** and
-paste it on a Mac through Universal Clipboard. The tool prints the signature and, as `signedTransaction`,
-the signed transaction for `near transaction send-signed-transaction`. The web page and the near-connect executor in
-`host/optical/` do the same in a browser.
+The terminal shows the request as one still code, or a loop of codes when it is larger. A bigger or
+zoomed-out window (⌘-) carries more per code: a 300 KB contract, 100–150 KB once compressed, takes
+8–10 s in a 46-row window when the phone keeps up. On the phone, tap **Scan Code** on the home screen
+and point the camera at the codes; the request appears, review it and tap **Approve**. The phone then
+shows one QR code with the signature: hold it up to the computer's camera if the tool offers one, or
+type or paste the letters shown under it at the prompt (case and spaces don't matter). A phone that
+isn't in Airplane Mode can also **Copy code** and paste it on a Mac through Universal Clipboard. The
+tool prints the signature and, as `signedTransaction`, the signed transaction for
+`near transaction send-signed-transaction`.
 
-**In a near-connect dapp.** Serve the folder (`python3 -m http.server -d host/optical 8080`) and
-open http://localhost:8080/dapp.html in Chrome or Edge: a small dapp that registers the executor
-as a near-connect debug wallet, with a message to sign, a transfer, and a contract deployment of
-30, 120 or 300 KB as a delegate action that is signed and returned but never sent (a request of
-many codes); Connect, choose "NEAR Signer": the code comes up alone, with what to do on the
-phone. Scan, approve, and Continue, which opens the camera page in a small window (allow pop-ups
-for the site if the browser blocks it; a browser in full-screen mode opens a tab); the request goes
-on as soon as it reads the code. The page shows the picture in a viewfinder, mirrored for a camera
-facing you, outlines a code the moment it reads it, shakes it off when it is not this request's
-answer, draws a check mark when the answer went through and closes itself, offers "Try again" when
-the camera could not start and "Switch camera" when there is more than one. On a phone or tablet
-Continue takes a photo of the code in place. Reading a photo and typing the letters under the code
-stay under it, Back brings the code up again, and a code pasted anywhere on the screen counts. The
-executor fills in nothing a dapp left out: a message without a 32-byte nonce or a recipient, or an
-AddKey without a permission, is refused rather than signed with zeros or as a full-access key. It
-checks every ed25519 signature with the browser's WebCrypto and refuses to go on in a browser
-without it. Any other dapp
-built on near-connect takes the same executor through the wallet list's Settings (the gear): paste
-the manifest from the top of `host/optical/executor/main.js`, with an executor URL the dapp can
-fetch and the camera page served next to it as HTML (a host such as GitHub Pages, or a local server
-that sends CORS headers; GitHub's raw URLs serve the page as text), and Add. http://localhost:8080/
-is the standalone page, which reads the phone's answer with the computer's camera in place, or from
-a photo. The connect screen offers two account types: Quantum-safe (recommended, the default for a
-new connection; ML-DSA-65, its address starts with `0u`) and Classic (ed25519). Below them, the
-account number picks Account N on the phone (1 by default) by writing its derivation path
-(`44'/397'/0'/0'/N'`), which Advanced shows and lets you replace with a custom one. Both types use
-the same path: the type chooses which of the phone's two keys at that path answers, and every later request for the connected account
-names its key's type (instruction bit `40`, P1 bit `40` over Bluetooth). The standalone page has
-the same choice, which follows a pasted transaction or delegate action to the type of the key it
-names. A quantum-safe account's list entry is
-its universal account, "Quantum-safe account of this key". Before that account's first
-transaction or delegate action the executor looks it up. On mainnet, one that does not exist yet
-or is funded but not activated is first created and activated for free by the account sponsor
-contract on `helper.trezu.near` ([near-account-sponsor](https://github.com/NEAR-DevHub/near-account-sponsor)):
-`create_universal_account` with the account's key-only state init, signed with a public
-function-call key that can call only that method, 30 TGas (about 10 burnt), no deposit. When the
-sponsor can't (testnet, its rate limit, a network error), one that does not
-exist yet asks for its first deposit (the address to copy, then "I've sent it"); one funded
-but not activated gets one more request from the phone, "Activate the account" (signer and
-receiver the account, one key-only `UniversalStateInit`, nonce `bootstrap_nonce + 1`). The app's
-request follows once the key is on the chain. The executor trusts ML-DSA-65 signatures (WebCrypto has none); the
-network verifies them. In a browser with Web Bluetooth (Chrome, Edge) each request screen also
-offers Bluetooth ("Use Bluetooth instead", and back with "Use the camera instead"): the request
-goes to the phone's Ledger Mode over the Ledger protocol (see "Protocol"), with P1's bit `0x40`
-for a quantum-safe key, and the answer comes back the same way, with no code to scan. "Connect
-over Bluetooth" opens the browser's device chooser; the link stays up for the rest of the flow
-and closes when it ends, and the way the last request went is the one the next starts with. Its screens fit the 417 × 556 pixels near-connect gives a sandboxed
-wallet on a computer (and its bottom sheet on a phone). Each call is one flow, its steps counted
-across all its screens ("Step 2 of 4", over one bar per step): a choice on the computer is one
-step, and each request to the phone two, its codes ("Scan this code with NEAR Signer", "Check the
-details there, then approve") and the phone's answer. Sign-in is four: the account type, the two
-of the address, and the account; a sign-in with a message six; a batch of transactions or
-delegate actions two per item; an account that needs a deposit or an activation adds its steps
-when that turns out. The account screen lists the accounts FastNEAR's index gives for the key and
-the key's own account, the first one chosen, and its button names the account it connects
-("Continue as …"); typing an account in is folded away under "My account isn't listed", and open
-with a note when the index can't be reached. A request that went through ends on a check mark,
-then the next step or the window closing, and one the phone refused on what happened in plain
-words and Close. The manifest's `permissions` need
-`storage`, `allowsOpen` and `bluetooth` (without it the device chooser is refused, and the
-executor says so and offers the camera).
+**In a near-connect dapp**, the **NEAR Signer** wallet does the same in the browser, through the camera
+or Bluetooth. [near-connect-near-signer](https://github.com/near/near-connect-near-signer) has the
+executor, how to register it, and a test dapp to try it with.
 
 ### 4. Continuous integration and formatting
 
@@ -910,23 +801,13 @@ GitHub Actions runs on every push to `main` or `master` and on every pull reques
 |---|---|
 | Format and lint | `scripts/format.sh --check` |
 | Fixtures match near-api-js | `scripts/regenerate-fixtures.sh`, then fails if the committed fixtures differ |
-| Camera-transfer JavaScript | in `host/optical`: `npm ci`, `npm run lint` (ESLint), `npm test`, `npm run build`, then fails if the committed executor bundle differs |
-| Rust camera-transfer crate | `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo publish --dry-run`, a build on the crate's minimum Rust, and the JavaScript sender piped into the Rust receiver (and the same frames from both) |
+| Camera transfer against the connectors | builds `near-signer-sim` and runs near-connect-near-signer's and near-signer-connector-rs's tests against it |
 | Test (Linux) | `scripts/test-all.sh` in the `swift:6.3-noble` container (swift-crypto) |
 | Test (macOS) | `scripts/test-all.sh` on macOS 26 (CryptoKit) |
 | Build iOS app | `xcodebuild` for the iOS Simulator (Debug) and for iPhone (Release, unsigned) |
 
 The workflows pin every action to a commit, and Dependabot proposes updates once a release is two
 weeks old. The app is neither signed nor published: signing needs the developer's own Apple team.
-
-The Rust crate is released with release-plz (`.github/workflows/release-plz.yml`, settings in
-`release-plz.toml`), as near-cli-rs and the other near crates are. On every push to `main` it
-opens or updates a `chore: release` pull request that bumps the crate's version and writes
-`host/rust/near-signer-qr/CHANGELOG.md` from the conventional commits that touch the crate.
-Merging that pull request publishes the crate to crates.io and tags the commit
-`near-signer-qr-v<version>`; no other push publishes anything. It uses the organization secrets
-`CARGO_REGISTRY_TOKEN` (crates.io, as `nearprotocol-ci`) and `NEARPROTOCOL_CI_PR_ACCESS` (opens
-the pull request so that CI runs on it), and fails with a message naming a missing one.
 
 Claude reviews each pull request when it's opened or marked ready for review, and again when a
 maintainer comments `@claude review` (`.github/workflows/claude-pr-review.yml`, with the
@@ -966,17 +847,17 @@ Verified on Linux (Swift 6.2 + swift-crypto):
 - **Python e2e tests.** All 20 pass, including fast mode over TCP and emulated BLE (checked on the wire). They check signed transactions byte for byte against near-api-js, and that the quantum-safe path signs a transaction, a delegate action and a message with ML-DSA-65 over the Ledger protocol; the universal account id and key handle match nearcore's and near-api-js's vectors.
 - **near-connect.** The real near-connect Ledger executor (fetched from GitHub) completed MTU
   negotiation, get version, get public key, transaction signing and NEP-413 signing over the
-  emulated BLE link. The NEAR Signer executor's own Bluetooth transport passes its 5 tests against
-  the simulator's BLE packets: framing, chunking, status words, and classic and quantum-safe keys
-  and signatures.
+  emulated BLE link. The NEAR Signer executor's own Bluetooth transport passes near-connect-near-signer's
+  tests against the simulator's BLE packets: framing, chunking, status words, and classic and
+  quantum-safe keys and signatures.
 - **near-cli-rs 0.30.1.** Its `sign-later` output was signed through the host CLI and the
   simulator, and `near transaction print-transaction signed` decoded the result with the same hash.
-- **Camera transfer.** The JavaScript and Rust senders' frames, with 30% dropped and the rest
-  reordered, reach `near-signer-sim optical`, which signs; the sender checks the answer and
-  verifies the signature. A 300 KB contract deployment goes the same way, compressed, with 20%
-  loss. The three fountain-code implementations agree frame for frame; 22 Node and 29 Rust
-  tests cover the codecs. The simulator's quantum-safe account signs the same way; Node checks
-  the answer's shape and the Rust binary verifies the 3309-byte signature.
+- **Camera transfer.** The frames of near-connect-near-signer (JavaScript) and
+  near-signer-connector-rs (Rust), with 30% dropped and the rest reordered, reach
+  `near-signer-sim optical`, which signs; the sender checks the answer and verifies the signature.
+  A 300 KB contract deployment goes the same way, compressed, with 20% loss. The three fountain-code
+  implementations agree frame for frame. The simulator's quantum-safe account signs the same way;
+  Node checks the answer's shape and the Rust binary verifies the 3309-byte signature.
 - **Quantum-safe derivation.** NEP-649's test vectors (its two 24-word vectors at
   `m/44'/397'/0'` and `m/44'/397'/0'/0'/1'`, and the first SLIP-10-shaped one) give the same node
   secrets and public keys in Swift, and NEP-645's secret-key example the same handle.

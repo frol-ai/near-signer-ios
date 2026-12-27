@@ -91,8 +91,8 @@ public struct OpticalFrame: Equatable, Sendable {
 
 /// The sending side: splits a message into fragments and produces frame after frame, for as long
 /// as the other side needs. The computer sends requests this way (the simulator and the tests use
-/// it; `host/optical/` is the same in JavaScript); the phone sends a long answer the same way
-/// with `prefix: OpticalFrame.answerPrefix`.
+/// it; near-connect-near-signer is the same in JavaScript, near-signer-connector-rs in Rust); the
+/// phone sends a long answer the same way with `prefix: OpticalFrame.answerPrefix`.
 public struct OpticalSender: Sendable {
     public let sessionId: UInt32
     public let fragmentSize: Int

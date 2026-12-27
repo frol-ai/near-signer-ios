@@ -4,8 +4,8 @@
 // framing, chunking and APDUs run unchanged, with no Bluetooth adapter. One GATT connection is
 // one TCP connection, as one Bluetooth session is one link for the simulator.
 //
-// Used by near-connect-ledger-executor.mjs (the real near-connect Ledger executor) and by
-// host/optical/test_ble.mjs (NEAR Signer's own executor transport). No npm dependencies.
+// Used by near-connect-ledger-executor.mjs, which runs the real near-connect Ledger executor.
+// near-connect-near-signer keeps a copy for its own Bluetooth transport. No npm dependencies.
 
 import net from "node:net";
 
