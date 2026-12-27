@@ -71,8 +71,8 @@ SIM_QUANTUM_ACCOUNT = "0u93dqa2195458tvcqrytek0769bzh748ky9ej02ctp52zm628c8wg"
 NEP645_SECRET_KEY = "ml-dsa-65:GdMxikMuRimoKStcDp78N8GXVK54z2HxgNhwKP6F3nMR"
 NEP645_HANDLE = "ml-dsa-65-hash:9vwLPu52AWDLcuTv6NJrTudA6yAfUYQjScU5123i2pkr"
 # A real ML-DSA-65 key, its handle, its universal account and a transaction it signed, made with
-# near-api-js (shared with the Rust crate's tests).
-with open(os.path.join(ROOT, "host", "rust", "near-signer-qr", "tests", "ml-dsa-65-vector.json")) as handle:
+# near-api-js (near-signer-connector-rs tests the same vector).
+with open(os.path.join(ROOT, "host", "python", "ml-dsa-65-vector.json")) as handle:
     ML_DSA_VECTOR = json.load(handle)
 # 1952 bytes without a zero at -33: with one, a delegate action naming it would read as naming an
 # ed25519 key until the signature's type settles it (see delegate_public_key).
